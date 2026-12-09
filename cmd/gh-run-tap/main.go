@@ -60,6 +60,7 @@ const usage = `usage:
                 [--base-dir dir] [--dry-run] [--socket path]
   gh-run-tap setup [--dry-run] [--non-interactive] [--secret-store keychain|file]
                    [--no-service] [--port 18470] [--socket path]
+                   [--skill] [--skill-dir dir]...
   gh-run-tap doctor [--json] [--socket path]
   gh-run-tap uninstall [--dry-run] [--non-interactive] [--secret] [--skill]
 `

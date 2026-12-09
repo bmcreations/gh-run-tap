@@ -147,6 +147,8 @@ func (s *setupRun) skillStep(ctx context.Context) {
 				done = "updated"
 			}
 			switch {
+			case !confirmed && s.o.dryRun && !s.o.nonInteractive:
+				s.plan("skill: would ask before writing %s (default yes)", s.e.tilde(t.path))
 			case !confirmed && t.action == skillUpdate:
 				s.note("skill: %s is out of date; pass --skill to update it", s.e.tilde(t.path))
 			case !confirmed:
@@ -286,7 +288,7 @@ func (d *doctor) skill() Check {
 		fixes = append(fixes, "gh-run-tap setup --skill updates a copy it wrote and leaves an edited one; delete an edited copy first to replace it")
 	}
 	if pluginDiffers {
-		fixes = append(fixes, "update the gh-run-tap plugin in Claude Code")
+		fixes = append(fixes, "the plugin and this binary are from different versions; update whichever is older")
 	}
 	if len(gone) > 0 && len(fixes) == 0 {
 		fixes = append(fixes, "run gh-run-tap setup --skill to write it again")

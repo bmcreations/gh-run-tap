@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -292,7 +293,7 @@ func TestDoctorSkill(t *testing.T) {
 		os.WriteFile(p, []byte("older plugin\n"), 0o644)
 		r := h.report()
 		wantStatus(t, r, "D9", StatusWarn, "differs from this build")
-		if c := check(t, r, "D9"); !strings.Contains(c.Fix, "update the gh-run-tap plugin") {
+		if c := check(t, r, "D9"); !strings.Contains(c.Fix, "update whichever is older") {
 			t.Errorf("fix = %q", c.Fix)
 		}
 	})
@@ -379,11 +380,38 @@ func TestUninstallSkillConfirm(t *testing.T) {
 		if !strings.Contains(h.stdout.String(), "skill: remove") {
 			t.Errorf("plan lacks the skill:\n%s", h.stdout)
 		}
-		after := h.snapshot()
-		for p, v := range after {
-			if snap[p] != v {
-				t.Errorf("%s changed", p)
-			}
+		if !reflect.DeepEqual(snap, h.snapshot()) {
+			t.Error("home tree changed")
 		}
 	})
+	t.Run("hook failure stops before the skill", func(t *testing.T) {
+		h := withURL(t)
+		if code := h.setup("--non-interactive", "--repo", "o/r", "--skill"); code != ExitOK {
+			t.Fatalf("setup: exit %d\n%s", code, h.output())
+		}
+		h.stdout.Reset()
+		h.stderr.Reset()
+		h.sys.gh.status["DELETE repos/o/r/hooks"] = 500
+		h.sys.gh.msg["DELETE repos/o/r/hooks"] = "Server Error"
+		if code := h.uninstall("--non-interactive", "--hooks", "--skill"); code != ExitFailed {
+			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		if !exists(h.skillFile()) {
+			t.Error("skill removed after the hook step failed")
+		}
+		if _, ok := recorded(h, h.skillFile()); !ok {
+			t.Error("skill record dropped")
+		}
+	})
+}
+
+// A dry run without --skill shows the question a terminal run would ask.
+func TestSetupSkillDryRunAsks(t *testing.T) {
+	h := newHarness(t, "linux")
+	if code := h.setup("--dry-run"); code != ExitOK {
+		t.Fatalf("exit %d\n%s", code, h.stderr)
+	}
+	if !strings.Contains(h.stdout.String(), "skill: would ask before writing ~/.agents/skills/gh-run-tap/SKILL.md (default yes)") {
+		t.Errorf("plan:\n%s", h.stdout)
+	}
 }
