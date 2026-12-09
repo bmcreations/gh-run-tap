@@ -193,8 +193,15 @@ type hook struct {
 	Active bool     `json:"active"`
 	Events []string `json:"events"`
 	Config struct {
-		URL string `json:"url"`
+		URL         string `json:"url"`
+		ContentType string `json:"content_type"`
 	} `json:"config"`
+}
+
+// adoptable reports whether h already does what setup's hook would: it is
+// active, posts JSON to publicURL and includes workflow_run.
+func (h hook) adoptable(publicURL string) bool {
+	return h.ID > 0 && h.Active && h.Config.ContentType == "json" && sameURL(h.Config.URL, publicURL) && h.workflowRun()
 }
 
 func (h hook) workflowRun() bool {
@@ -255,7 +262,11 @@ func permissionHelp(t target) string {
 	if t.scope == scopeOrg {
 		need = `an organization owner with the "Webhooks" organization permission, or the classic admin:org_hook scope`
 	}
-	return fmt.Sprintf("%s was not found, or the gh token cannot manage its hooks. It needs %s. To add the classic scope, run: gh auth refresh --hostname %s --scopes write:repo_hook", t, need, GHHost)
+	scope := "write:repo_hook"
+	if t.scope == scopeOrg {
+		scope = "admin:org_hook"
+	}
+	return fmt.Sprintf("%s was not found, or the gh token cannot manage its hooks. It needs %s. To add the classic scope, run: gh auth refresh --hostname %s --scopes %s", t, need, GHHost, scope)
 }
 
 // listHooks reads up to HookPages pages of t's hooks. A full last page
@@ -263,6 +274,10 @@ func permissionHelp(t target) string {
 func (g gh) listHooks(ctx context.Context, t target, publicURL string) ([]hook, error) {
 	var all []hook
 	for page := 1; page <= HookPages; page++ {
+		// call outlives a signal, so check between pages.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		r, err := g.call(ctx, "GET", listPath(t, page), nil)
 		if err != nil {
 			return nil, err
@@ -291,12 +306,22 @@ func listPath(t target, page int) string {
 
 func hookPath(t target, id int64) string { return fmt.Sprintf("%s/hooks/%d", t.api(), id) }
 
-// classify picks the hook to adopt: the lowest id among hooks with this
-// URL whose events include workflow_run or *. others are the remaining
-// matches, reported and left alone.
-func classify(hs []hook, publicURL string) (adopt int64, others []int64) {
+// deleteHint is the command a person runs to delete one hook by hand.
+func deleteHint(t target, id int64) string {
+	return fmt.Sprintf("gh api --hostname %s --method DELETE %s", GHHost, hookPath(t, id))
+}
+
+// classify picks the hook to adopt: the lowest id among adoptable hooks.
+// others are the remaining adoptable ones, and unusable the hooks with
+// this URL and workflow_run that are inactive or not JSON; both are
+// reported and left alone.
+func classify(hs []hook, publicURL string) (adopt int64, others, unusable []int64) {
 	for _, h := range hs {
 		if h.ID <= 0 || !sameURL(h.Config.URL, publicURL) || !h.workflowRun() {
+			continue
+		}
+		if !h.adoptable(publicURL) {
+			unusable = append(unusable, h.ID)
 			continue
 		}
 		switch {
@@ -309,7 +334,7 @@ func classify(hs []hook, publicURL string) (adopt int64, others []int64) {
 			others = append(others, h.ID)
 		}
 	}
-	return adopt, others
+	return adopt, others, unusable
 }
 
 // createHook posts the body and reads only the new hook's id.
@@ -335,14 +360,37 @@ func (g gh) createHook(ctx context.Context, t target, publicURL, secret string) 
 	return v.ID, nil
 }
 
-// deleteHook removes a hook. A 404 means it is already gone.
+// errHookNotFound is a 404 on a hook delete. GitHub sends it both for a
+// hook that is gone and for a token that cannot manage the target's hooks.
+var errHookNotFound = errors.New("HTTP 404: the hook is gone, or the gh token cannot manage it")
+
+// deleteHook removes a hook. A 404 is errHookNotFound.
 func (g gh) deleteHook(ctx context.Context, t target, id int64, publicURL string) error {
 	r, err := g.call(ctx, "DELETE", hookPath(t, id), nil)
 	if err != nil {
 		return err
 	}
-	if !r.ok() && r.status != 404 {
+	switch {
+	case r.status == 404:
+		return errHookNotFound
+	case !r.ok():
 		return fmt.Errorf("HTTP %d: %s", r.status, r.message(publicURL))
+	}
+	return nil
+}
+
+// hookGone settles a 404 on a delete: the hook is gone only when the
+// target's hook list reads and does not hold id. A list that fails, such
+// as a 404 for a token without hook permission, is an error.
+func (g gh) hookGone(ctx context.Context, t target, id int64, publicURL string) error {
+	hs, err := g.listHooks(ctx, t, publicURL)
+	if err != nil {
+		return fmt.Errorf("the delete got HTTP 404 and the hook list failed: %v", err)
+	}
+	for _, h := range hs {
+		if h.ID == id {
+			return errors.New("the delete got HTTP 404 but the hook is still listed")
+		}
 	}
 	return nil
 }

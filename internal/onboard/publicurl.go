@@ -72,6 +72,9 @@ func parsePublicURL(raw string) (string, error) {
 	}
 	path := u.EscapedPath()
 	if host == smeeHost {
+		if port != "" {
+			return "", errors.New("a smee.io URL may not name a port")
+		}
 		if !smeeChannel.MatchString(path) {
 			return "", errors.New("a smee.io URL must be https://smee.io/<channel>")
 		}
@@ -85,7 +88,9 @@ func parsePublicURL(raw string) (string, error) {
 	return "https://" + hp + path, nil
 }
 
-func publicHost(canon string) string {
+// publicHostPort is canon's host with its port, if it names one: the Host
+// header a client sends, so the --allow-host value.
+func publicHostPort(canon string) string {
 	u, err := url.Parse(canon)
 	if err != nil {
 		return ""
@@ -93,13 +98,23 @@ func publicHost(canon string) string {
 	return u.Host
 }
 
-func isSmee(canon string) bool { return publicHost(canon) == smeeHost }
+// publicHostname is canon's host without a port, lower-cased: what the
+// smee and trial checks compare, so a port cannot slip past them.
+func publicHostname(canon string) string {
+	u, err := url.Parse(canon)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func isSmee(canon string) bool { return publicHostname(canon) == smeeHost }
 
 // isTrial reports whether canon is a trial URL: a quick cloudflared tunnel
 // or a smee channel. Either needs --allow-trial-url or a second typed
 // confirmation before a hook points at it.
 func isTrial(canon string) bool {
-	h := publicHost(canon)
+	h := publicHostname(canon)
 	return h == smeeHost || h == trialDomain || strings.HasSuffix(h, "."+trialDomain)
 }
 
@@ -127,7 +142,7 @@ func allowHostFor(canon string) string {
 	if canon == "" || isSmee(canon) {
 		return ""
 	}
-	return publicHost(canon)
+	return publicHostPort(canon)
 }
 
 // sameURL compares two hook URLs after canonical form, so a hook made by

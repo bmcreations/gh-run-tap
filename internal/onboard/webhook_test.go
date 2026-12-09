@@ -2,8 +2,10 @@ package onboard
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -46,11 +48,12 @@ func (h *harness) output() string { return h.stdout.String() + h.stderr.String()
 
 func TestParsePublicURL(t *testing.T) {
 	for in, want := range map[string]string{
-		"https://Hooks.Example.com/webhook":         "https://hooks.example.com/webhook",
-		"https://hooks.example.com:443/webhook":     "https://hooks.example.com/webhook",
-		"https://hooks.example.com:8443/webhook":    "https://hooks.example.com:8443/webhook",
-		"https://box.tail1234.ts.net:10000/webhook": "https://box.tail1234.ts.net:10000/webhook",
-		"https://smee.io/AbC_d-1":                   "https://smee.io/AbC_d-1",
+		"https://Hooks.Example.com/webhook":          "https://hooks.example.com/webhook",
+		"https://hooks.example.com:443/webhook":      "https://hooks.example.com/webhook",
+		"https://hooks.example.com:8443/webhook":     "https://hooks.example.com:8443/webhook",
+		"https://box.tail1234.ts.net:10000/webhook":  "https://box.tail1234.ts.net:10000/webhook",
+		"https://smee.io/AbC_d-1":                    "https://smee.io/AbC_d-1",
+		"https://abc.trycloudflare.com:8443/webhook": "https://abc.trycloudflare.com:8443/webhook",
 	} {
 		got, err := parsePublicURL(in)
 		if err != nil || got != want {
@@ -74,11 +77,82 @@ func TestParsePublicURL(t *testing.T) {
 		"https://hooks.example.com/web hook",
 		"https://smee.io/",
 		"https://smee.io/a/b",
+		"https://smee.io:8443/Chan",
+		"https://smee.io:443/Chan",
 		"https://hooks.example.com/" + strings.Repeat("a", MaxPublicURL),
 	} {
 		if got, err := parsePublicURL(in); err == nil {
 			t.Errorf("%q accepted as %q", in, got)
 		}
+	}
+}
+
+// A port does not hide a smee or trial host from the checks, while the
+// allow-host keeps the port a client puts in Host.
+func TestPublicURLPorts(t *testing.T) {
+	trial := "https://abc.trycloudflare.com:8443/webhook"
+	if !isTrial(trial) || isSmee(trial) || allowHostFor(trial) != "abc.trycloudflare.com:8443" {
+		t.Errorf("%s: trial %v, smee %v, allow-host %q", trial, isTrial(trial), isSmee(trial), allowHostFor(trial))
+	}
+	smee := "https://smee.io:8443/Chan"
+	if !isTrial(smee) || !isSmee(smee) || allowHostFor(smee) != "" {
+		t.Errorf("%s: trial %v, smee %v, allow-host %q", smee, isTrial(smee), isSmee(smee), allowHostFor(smee))
+	}
+	if got := displayURL(smee); got != smeeRedacted {
+		t.Errorf("displayURL = %q", got)
+	}
+	if got := redactURL("bad url "+smee+" and smee.io:8443/Chan", smee); strings.Contains(got, "Chan") {
+		t.Errorf("redactURL = %q", got)
+	}
+}
+
+// A smee URL with a port is refused without echoing the channel, and one
+// saved by an earlier build stays redacted in the setup summary, the
+// dry-run plan and doctor.
+func TestSmeeURLWithPort(t *testing.T) {
+	smee := "https://smee.io:8443/PrivateChannel42"
+	h := newHarness(t, "linux")
+	h.leakURL = "PrivateChannel42"
+	if code := h.setup("--non-interactive", "--public-url", smee); code == ExitOK {
+		t.Fatalf("accepted %s\n%s", smee, h.output())
+	}
+
+	h = withURL(t)
+	h.leakURL = "PrivateChannel42"
+	st := h.state()
+	st.PublicURL = smee
+	if err := writeState(h.statePath(), st); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitUsage {
+		t.Errorf("setup: exit %d\n%s", code, h.output())
+	}
+	if !strings.Contains(h.output(), smeeRedacted+" is a trial URL") {
+		t.Errorf("trial check missed the port:\n%s", h.output())
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+	if code := h.setup("--dry-run", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("dry run: exit %d\n%s", code, h.output())
+	}
+	for _, w := range []string{smeeRedacted + " (saved)", `"url":"` + smeeRedacted + `"`} {
+		if !strings.Contains(h.output(), w) {
+			t.Errorf("want %q in:\n%s", w, h.output())
+		}
+	}
+	for _, c := range h.sys.calls() {
+		if c.cmd.Path == ghBin && len(c.cmd.Args) > 6 && c.cmd.Args[4] == "GET" {
+			continue
+		}
+		if mutating(c.cmd) {
+			t.Errorf("dry run ran %s", c)
+		}
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.doctor()
+	if strings.Contains(h.output(), "smee.io:8443") {
+		t.Errorf("doctor:\n%s", h.output())
 	}
 }
 
@@ -163,6 +237,8 @@ func TestHookList(t *testing.T) {
 		{name: "same URL with *", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"*"}, URL: hookURL}}, adopt: 9, pages: 1},
 		{name: "same URL other spelling", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"push", "workflow_run"}, URL: "https://HOOKS.example.com:443/webhook"}}, adopt: 9, pages: 1},
 		{name: "same URL other events only", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"push"}, URL: hookURL}}, pages: 1},
+		{name: "same URL inactive", hooks: []fakeHook{{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL}}, pages: 1},
+		{name: "same URL form content", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"workflow_run"}, URL: hookURL, ContentType: "form"}}, pages: 1},
 		{name: "other URL with workflow_run", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"workflow_run"}, URL: other}}, pages: 1},
 		{name: "two matches adopt the lower id", hooks: []fakeHook{
 			{ID: 12, Active: true, Events: []string{"workflow_run"}, URL: hookURL},
@@ -217,6 +293,11 @@ func TestHookList(t *testing.T) {
 			}
 			if tc.name == "two matches adopt the lower id" && !strings.Contains(h.output(), "hooks 12 also post to this URL") {
 				t.Errorf("other match not reported:\n%s", h.output())
+			}
+			if strings.HasPrefix(tc.name, "same URL inactive") || strings.HasPrefix(tc.name, "same URL form") {
+				if !strings.Contains(h.output(), "hooks 9 post workflow_run to this URL but are inactive or do not send JSON") {
+					t.Errorf("unusable hook not reported:\n%s", h.output())
+				}
 			}
 		})
 	}
@@ -349,6 +430,98 @@ func TestHookRerunAdopts(t *testing.T) {
 	}
 }
 
+// S6 drops records of hooks GitHub no longer lists; a dry run only plans it.
+func TestHookPruneGone(t *testing.T) {
+	h := withURL(t)
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	old := h.state().Hooks[0].ID
+	h.sys.gh.hooks["repos/o/r"] = nil
+	h.sys.reset()
+	h.stdout.Reset()
+	if code := h.setup("--dry-run", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("dry run: exit %d\n%s", code, h.output())
+	}
+	if !strings.Contains(h.output(), "would drop their records") {
+		t.Errorf("dry run:\n%s", h.output())
+	}
+	if hs := h.state().Hooks; len(hs) != 1 || hs[0].ID != old {
+		t.Errorf("dry run wrote state: %+v", hs)
+	}
+	h.stdout.Reset()
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	if !strings.Contains(h.output(), fmt.Sprintf("hooks %d are recorded but no longer on GitHub; dropped their records", old)) {
+		t.Errorf("output:\n%s", h.output())
+	}
+	hs := h.state().Hooks
+	if len(hs) != 1 || hs[0].ID == old || !hs[0].Created {
+		t.Errorf("hooks = %+v", hs)
+	}
+}
+
+// A hook setup created for an earlier public URL is reported with the
+// command that deletes it, and left on GitHub and in the state file.
+func TestHookPruneOtherURL(t *testing.T) {
+	h := withURL(t)
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	old := h.state().Hooks[0].ID
+	h.sys.reset()
+	h.stdout.Reset()
+	if code := h.setup("--non-interactive", "--public-url", "https://other.example.com/webhook", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	want := fmt.Sprintf("hook %d, which setup created, posts to another URL than https://other.example.com/webhook; left on GitHub. Delete it with gh api --hostname github.com --method DELETE repos/o/r/hooks/%d", old, old)
+	if !strings.Contains(h.output(), want) {
+		t.Errorf("want %q in:\n%s", want, h.output())
+	}
+	if len(h.ghAPI("DELETE")) != 0 {
+		t.Errorf("deleted: %v", h.ghAPI("DELETE"))
+	}
+	if n := len(h.sys.gh.hooks["repos/o/r"]); n != 2 {
+		t.Errorf("%d hooks on GitHub", n)
+	}
+	if hs := h.state().Hooks; len(hs) != 2 || hs[0].ID != old {
+		t.Errorf("hooks = %+v", hs)
+	}
+}
+
+// When the state file cannot record a new hook, setup deletes the hook
+// rather than leave one it cannot find again.
+func TestHookRecordFails(t *testing.T) {
+	h := withURL(t)
+	dir := filepath.Join(h.home, ".gh-run-tap")
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	h.sys.onRun = func(c sysexec.Cmd) {
+		if c.Path != ghBin || len(c.Args) < 7 {
+			return
+		}
+		switch {
+		case c.Args[4] == "POST" && strings.HasSuffix(c.Args[6], "/hooks"):
+			// privdir refuses a directory others can read.
+			os.Chmod(dir, 0o750)
+		case c.Args[4] == "DELETE":
+			os.Chmod(dir, 0o700)
+		}
+	}
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("exit %d\n%s", code, h.output())
+	}
+	if len(h.ghAPI("DELETE")) != 1 || len(h.sys.gh.hooks["repos/o/r"]) != 0 {
+		t.Errorf("hook not rolled back: %v", h.callNames())
+	}
+	if !strings.Contains(h.output(), "recording hook 1001: ") || !strings.Contains(h.output(), "deleted it") {
+		t.Errorf("output:\n%s", h.output())
+	}
+	if hs := h.state().Hooks; len(hs) != 0 {
+		t.Errorf("hooks = %+v", hs)
+	}
+}
+
 // B12: 404 and 422 print their messages and are not retried; the
 // preconditions stop before any API call.
 func TestHookErrors(t *testing.T) {
@@ -407,6 +580,19 @@ func TestHookErrors(t *testing.T) {
 				t.Errorf("hooks recorded: %+v", h.state().Hooks)
 			}
 		})
+	}
+}
+
+// An org's 404 names the org scope to add.
+func TestHookOrgPermissionHelp(t *testing.T) {
+	h := withURL(t)
+	h.sys.gh.status["GET orgs/acme/hooks"] = 404
+	if code := h.setup("--non-interactive", "--org", "acme"); code != ExitFailed {
+		t.Fatalf("exit %d\n%s", code, h.output())
+	}
+	out := h.output()
+	if !strings.Contains(out, "--scopes admin:org_hook") || strings.Contains(out, "write:repo_hook") {
+		t.Errorf("output:\n%s", out)
 	}
 }
 
@@ -525,7 +711,8 @@ func TestUninstallHooks(t *testing.T) {
 		if !h.sys.loaded {
 			t.Error("service removed")
 		}
-		want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: id, Created: true}}
+		// A failed run leaves the adopted record for the run that finishes.
+		want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: id, Created: true}, {Scope: scopeRepo, Target: "o/adopted", ID: 5}}
 		if !reflect.DeepEqual(h.state().Hooks, want) {
 			t.Errorf("hooks = %+v", h.state().Hooks)
 		}
@@ -539,6 +726,81 @@ func TestUninstallHooks(t *testing.T) {
 		h.sys.gh.hooks["repos/o/r"] = nil
 		if code := h.uninstall("--non-interactive", "--hooks"); code != ExitOK {
 			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		if len(h.ghAPI("GET")) != 1 || !strings.Contains(h.stdout.String(), "is already gone") {
+			t.Errorf("404 not confirmed by a list:\n%s", h.output())
+		}
+	})
+
+	// GitHub sends 404 to a token without hook permission too: the list
+	// confirms, and a failed list keeps the record and stops the run.
+	t.Run("404 without permission", func(t *testing.T) {
+		h, id := prepare(t)
+		h.sys.gh.status["DELETE repos/o/r/hooks"] = 404
+		h.sys.gh.status["GET repos/o/r/hooks"] = 404
+		if code := h.uninstall("--non-interactive", "--hooks", "--secret"); code != ExitFailed {
+			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		if len(h.sys.gh.hooks["repos/o/r"]) != 1 {
+			t.Error("hook gone from the fake")
+		}
+		if _, err := os.Stat(h.secretPath()); err != nil {
+			t.Errorf("secret touched: %v", err)
+		}
+		if !h.sys.loaded {
+			t.Error("service removed")
+		}
+		want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: id, Created: true}, {Scope: scopeRepo, Target: "o/adopted", ID: 5}}
+		if !reflect.DeepEqual(h.state().Hooks, want) {
+			t.Errorf("hooks = %+v", h.state().Hooks)
+		}
+		if !strings.Contains(h.stdout.String(), "the delete got HTTP 404 and the hook list failed") {
+			t.Errorf("output:\n%s", h.output())
+		}
+	})
+
+	t.Run("404 but still listed", func(t *testing.T) {
+		h, id := prepare(t)
+		h.sys.gh.status["DELETE repos/o/r/hooks"] = 404
+		if code := h.uninstall("--non-interactive", "--hooks"); code != ExitFailed {
+			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		if !strings.Contains(h.stdout.String(), "still listed") || !h.sys.loaded {
+			t.Errorf("output:\n%s", h.output())
+		}
+		if hs := h.state().Hooks; len(hs) != 2 || hs[0].ID != id {
+			t.Errorf("hooks = %+v", hs)
+		}
+	})
+
+	// A failure after the hooks step keeps the adopted records, as a
+	// locked Keychain would.
+	t.Run("later failure keeps adopted records", func(t *testing.T) {
+		h, _ := prepare(t)
+		h.sys.failStop = true
+		if code := h.uninstall("--non-interactive", "--hooks", "--secret"); code != ExitFailed {
+			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		want := []HookState{{Scope: scopeRepo, Target: "o/adopted", ID: 5}}
+		if !reflect.DeepEqual(h.state().Hooks, want) {
+			t.Errorf("hooks = %+v", h.state().Hooks)
+		}
+	})
+
+	// A dry run prints its plan and exits 0 without gh, saying where the
+	// real run would stop.
+	t.Run("dry run without gh", func(t *testing.T) {
+		h, _ := prepare(t)
+		h.noGH = true
+		if code := h.uninstall("--dry-run", "--hooks", "--secret"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		out := h.stdout.String()
+		if !strings.Contains(out, "gh is not on PATH") || !strings.Contains(out, "The real run would stop here") {
+			t.Errorf("plan:\n%s", out)
+		}
+		if strings.Contains(out, "service:") {
+			t.Errorf("plan goes past where the real run stops:\n%s", out)
 		}
 	})
 
@@ -649,12 +911,17 @@ func TestDoctorHooks(t *testing.T) {
 		name   string
 		break_ func(h *harness, fh *fakeHook)
 		status string
+		fix    string
 	}{
 		{name: "ok", break_: func(*harness, *fakeHook) {}, status: StatusOK},
-		{name: "deleted", break_: func(h *harness, _ *fakeHook) { h.sys.gh.hooks["repos/o/r"] = nil }, status: StatusFail},
+		{name: "deleted", break_: func(h *harness, _ *fakeHook) { h.sys.gh.hooks["repos/o/r"] = nil }, status: StatusFail,
+			fix: "run gh-run-tap setup --repo o/r, which drops its record"},
+		{name: "not JSON", break_: func(_ *harness, fh *fakeHook) { fh.ContentType = "form" }, status: StatusFail,
+			fix: "--method DELETE repos/o/r/hooks/"},
 		{name: "inactive", break_: func(_ *harness, fh *fakeHook) { fh.Active = false }, status: StatusFail},
 		{name: "no workflow_run", break_: func(_ *harness, fh *fakeHook) { fh.Events = []string{"push"} }, status: StatusFail},
-		{name: "other URL", break_: func(_ *harness, fh *fakeHook) { fh.URL = "https://else.example.com/webhook" }, status: StatusFail},
+		{name: "other URL", break_: func(_ *harness, fh *fakeHook) { fh.URL = "https://else.example.com/webhook" }, status: StatusFail,
+			fix: "delete hook 1001 with gh api --hostname github.com --method DELETE repos/o/r/hooks/1001, then run gh-run-tap setup --repo o/r"},
 		{name: "server error", break_: func(h *harness, _ *fakeHook) { h.sys.gh.status["GET repos/o/r/hooks/"] = 502 }, status: StatusWarn},
 		{name: "gh missing", break_: func(h *harness, _ *fakeHook) { h.noGH = true }, status: StatusWarn},
 	} {
@@ -666,8 +933,12 @@ func TestDoctorHooks(t *testing.T) {
 			h.sys.reset()
 			tc.break_(h, h.sys.gh.hooks["repos/o/r"][0])
 			r := remote(h)
-			if c := check(t, r, "D10"); c.Status != tc.status {
+			c := check(t, r, "D10")
+			if c.Status != tc.status {
 				t.Errorf("D10 = %s %q, want %s", c.Status, c.Detail, tc.status)
+			}
+			if !strings.Contains(c.Fix, tc.fix) {
+				t.Errorf("D10 fix = %q, want %q", c.Fix, tc.fix)
 			}
 			for _, c := range h.sys.calls() {
 				if mutating(c.cmd) {
@@ -680,9 +951,15 @@ func TestDoctorHooks(t *testing.T) {
 
 // A trial URL needs a second confirmation in an interactive run.
 func TestHookTrialConfirm(t *testing.T) {
-	for _, answer := range []string{"n", "y"} {
+	for _, tc := range []struct{ url, answer string }{
+		{"https://abc-def.trycloudflare.com/webhook", "n"},
+		{"https://abc-def.trycloudflare.com/webhook", "y"},
+		{"https://abc.trycloudflare.com:8443/webhook", "n"},
+		{"https://abc.trycloudflare.com:8443/webhook", "y"},
+	} {
+		answer := tc.answer
 		h := newHarness(t, "linux")
-		if code := h.setup("--non-interactive", "--public-url", "https://abc-def.trycloudflare.com/webhook"); code != ExitOK {
+		if code := h.setup("--non-interactive", "--public-url", tc.url); code != ExitOK {
 			t.Fatalf("setup: exit %d\n%s", code, h.output())
 		}
 		h.sys.reset()
@@ -713,17 +990,24 @@ func TestHookSignal(t *testing.T) {
 		// method defaults to POST.
 		method, at string
 		adopt      bool
+		// full puts 150 unrelated hooks on the target, so the list has a
+		// second page.
+		full bool
 	}{
 		{name: "SIGINT during the ping wait", at: "/pings", want: ExitSIGINT},
 		{name: "SIGTERM during the ping wait", cause: ErrSIGTERM, at: "/pings", want: ExitSIGTERM},
 		{name: "SIGINT during the create", at: "/hooks", want: ExitSIGINT},
 		{name: "SIGINT during the list", method: "GET", at: "/hooks?per_page=100&page=1", want: ExitSIGINT},
+		{name: "SIGINT between list pages", method: "GET", at: "/hooks?per_page=100&page=1", want: ExitSIGINT, full: true},
 		{name: "SIGINT, adopted", at: "/pings", want: ExitSIGINT, adopt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := withURL(t)
 			if tc.adopt {
 				h.sys.gh.add("repos/o/r", fakeHook{ID: 77, Active: true, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})
+			}
+			for i := 0; tc.full && i < 150; i++ {
+				h.sys.gh.add("repos/o/r", fakeHook{Active: true, Events: []string{"push"}, URL: "https://elsewhere.example.com/webhook"})
 			}
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)

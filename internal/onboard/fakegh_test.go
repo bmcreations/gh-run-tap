@@ -32,6 +32,8 @@ type fakeHook struct {
 	Events []string
 	URL    string
 	Secret string
+	// ContentType is the config's content_type; empty is "json".
+	ContentType string
 }
 
 // fakeGH models gh api against GitHub's hook endpoints. A ping is signed
@@ -102,11 +104,17 @@ func (g *fakeGH) reply(c sysexec.Cmd) sysexec.Result {
 	t := g.f.t
 	a := c.Args
 	for _, s := range []string{generated, testkit.Secret} {
-		for _, x := range append(append([]string{}, a...), c.Env...) {
+		for _, x := range a {
 			if strings.Contains(x, s) {
-				t.Errorf("B3: secret in the argv or environment of gh %q", a)
+				t.Errorf("B3: secret in the argv of gh %q", a)
 			}
 		}
+	}
+	// A gh call sets no environment of its own, so sysexec.Exec gives it
+	// os.Environ() through sysexec.Environ, which drops the secret
+	// variable (TestRunDropsSecretFromInheritedEnv).
+	if c.Env != nil {
+		t.Errorf("gh %q runs with its own environment", a)
 	}
 	if strings.Join(a, " ") == "auth status --hostname github.com" {
 		if g.authFail {
@@ -210,9 +218,13 @@ func (g *fakeGH) reply(c sysexec.Cmd) sysexec.Result {
 
 // view is a hook as GitHub returns it: the secret masked.
 func (g *fakeGH) view(h *fakeHook) map[string]any {
+	ct := h.ContentType
+	if ct == "" {
+		ct = "json"
+	}
 	return map[string]any{
 		"type": "Repository", "id": h.ID, "name": "web", "active": h.Active, "events": h.Events,
-		"config": map[string]any{"url": h.URL, "content_type": "json", "insecure_ssl": "0", "secret": "********"},
+		"config": map[string]any{"url": h.URL, "content_type": ct, "insecure_ssl": "0", "secret": "********"},
 	}
 }
 

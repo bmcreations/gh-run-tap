@@ -34,7 +34,7 @@ func (d *doctor) publicURL() Check {
 	}
 	b, err := os.ReadFile(d.mgr.path)
 	if errors.Is(err, os.ErrNotExist) {
-		c.Status, c.Detail = StatusWarn, fmt.Sprintf("%s; no unit at %s, so serve's own --allow-host is unknown", u, d.mgr.path)
+		c.Status, c.Detail = StatusWarn, fmt.Sprintf("%s; no unit at %s, so serve's own --allow-host is unknown", displayURL(u), d.mgr.path)
 		c.Fix = "pass --allow-host " + host + " to gh-run-tap serve, or run gh-run-tap setup"
 		return c
 	}
@@ -49,12 +49,12 @@ func (d *doctor) publicURL() Check {
 	}
 	for i := 0; i+1 < len(args); i++ {
 		if args[i] == "--allow-host" && strings.EqualFold(args[i+1], host) {
-			c.Status, c.Detail = StatusOK, fmt.Sprintf("%s; the unit allows Host %s", u, host)
+			c.Status, c.Detail = StatusOK, fmt.Sprintf("%s; the unit allows Host %s", displayURL(u), host)
 			return c
 		}
 	}
 	c.Status = StatusFail
-	c.Detail = fmt.Sprintf("%s; the unit at %s does not allow Host %s, so the daemon rejects every delivery", u, d.mgr.path, host)
+	c.Detail = fmt.Sprintf("%s; the unit at %s does not allow Host %s, so the daemon rejects every delivery", displayURL(u), d.mgr.path, host)
 	c.Fix = "run gh-run-tap setup to re-render the unit"
 	return c
 }
@@ -74,7 +74,7 @@ func (d *doctor) hooks(ctx context.Context) Check {
 	}
 	g := gh{e: d.e, path: path}
 	c.Status = StatusOK
-	var parts []string
+	var parts, fixes []string
 	worse := func(s string) {
 		if s == StatusFail || (s == StatusWarn && c.Status == StatusOK) {
 			c.Status = s
@@ -93,39 +93,56 @@ func (d *doctor) hooks(ctx context.Context) Check {
 			parts = append(parts, fmt.Sprintf("record %q/%d is not a valid hook", h.Target, h.ID))
 			continue
 		}
-		problem, status := d.checkHook(ctx, g, t, h.ID)
+		problem, status, fix := d.checkHook(ctx, g, t, h)
 		worse(status)
 		if status == StatusOK {
 			parts = append(parts, name+" ok")
 		} else {
 			parts = append(parts, name+": "+problem)
 		}
+		if fix != "" {
+			fixes = append(fixes, fix)
+		}
 	}
 	c.Detail = strings.Join(parts, "; ")
 	if c.Status == StatusFail {
-		c.Fix = "run gh-run-tap setup --repo or --org for that target to create a new hook"
+		c.Fix = strings.Join(fixes, "; ")
 	}
 	return c
 }
 
-func (d *doctor) checkHook(ctx context.Context, g gh, t target, id int64) (string, string) {
-	r, err := g.call(ctx, "GET", hookPath(t, id), nil)
+// setupFlag is the setup flag that names t.
+func setupFlag(t target) string {
+	if t.scope == scopeOrg {
+		return "--org " + t.name
+	}
+	return "--repo " + t.name
+}
+
+// checkHook reads one recorded hook and returns what is wrong with it, the
+// status, and for a fail the fix.
+func (d *doctor) checkHook(ctx context.Context, g gh, t target, rec HookState) (problem, status, fix string) {
+	r, err := g.call(ctx, "GET", hookPath(t, rec.ID), nil)
 	if err != nil {
-		return err.Error(), StatusWarn
+		return err.Error(), StatusWarn, ""
 	}
 	if r.status == 404 {
-		return "gone, or the gh token cannot read it", StatusFail
+		return "gone, or the gh token cannot read it", StatusFail,
+			fmt.Sprintf("if hook %d is gone, run gh-run-tap setup %s, which drops its record and creates a new hook; otherwise give the gh token the Webhooks permission on %s", rec.ID, setupFlag(t), t)
 	}
 	if !r.ok() {
-		return fmt.Sprintf("HTTP %d: %s", r.status, r.message(d.st.PublicURL)), StatusWarn
+		return fmt.Sprintf("HTTP %d: %s", r.status, r.message(d.st.PublicURL)), StatusWarn, ""
 	}
 	var h hook
 	if json.Unmarshal(r.body, &h) != nil {
-		return "the reply is not a hook", StatusWarn
+		return "the reply is not a hook", StatusWarn, ""
 	}
 	var bad []string
 	if !h.Active {
 		bad = append(bad, "inactive")
+	}
+	if h.Config.ContentType != "json" {
+		bad = append(bad, "does not send JSON")
 	}
 	if !h.workflowRun() {
 		bad = append(bad, "does not include workflow_run")
@@ -133,8 +150,12 @@ func (d *doctor) checkHook(ctx context.Context, g gh, t target, id int64) (strin
 	if d.st.PublicURL == "" || !sameURL(h.Config.URL, d.st.PublicURL) {
 		bad = append(bad, "posts to another URL than the saved one")
 	}
-	if len(bad) > 0 {
-		return strings.Join(bad, ", "), StatusFail
+	if len(bad) == 0 {
+		return "", StatusOK, ""
 	}
-	return "", StatusOK
+	fix = fmt.Sprintf("run gh-run-tap setup %s to create a hook that matches", setupFlag(t))
+	if rec.Created {
+		fix = fmt.Sprintf("delete hook %d with %s, then run gh-run-tap setup %s", rec.ID, deleteHint(t, rec.ID), setupFlag(t))
+	}
+	return strings.Join(bad, ", "), StatusFail, fix
 }

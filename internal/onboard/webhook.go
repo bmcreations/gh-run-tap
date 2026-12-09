@@ -2,6 +2,7 @@ package onboard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -236,18 +237,22 @@ func (s *setupRun) askTargets(url string) []target {
 // a signal, after rolling back a hook this run created.
 func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret string) int {
 	hs, err := g.listHooks(ctx, t, url)
-	if err != nil {
-		s.hookFail("webhooks: %s failed: %v", t, err)
-		return ExitOK
-	}
 	// gh calls run to completion after a signal, so stop here rather than
 	// create a hook only to roll it back.
 	if ctx.Err() != nil {
 		return s.stopped(ctx)
 	}
-	adopt, others := classify(hs, url)
+	if err != nil {
+		s.hookFail("webhooks: %s failed: %v", t, err)
+		return ExitOK
+	}
+	s.pruneHooks(g, t, url, hs)
+	adopt, others, unusable := classify(hs, url)
 	if len(others) > 0 {
 		s.note("webhooks: %s: hooks %s also post to this URL; left alone", t, joinIDs(others))
+	}
+	if len(unusable) > 0 {
+		s.note("webhooks: %s: hooks %s post workflow_run to this URL but are inactive or do not send JSON; left alone, and setup does not adopt them", t, joinIDs(unusable))
 	}
 	if s.o.dryRun {
 		s.hookPlan(g, t, url, adopt)
@@ -262,7 +267,14 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 		created = true
 		s.recordHook(t, id, true)
 		if err := s.saveState(); err != nil {
-			s.e.logf("gh-run-tap setup: %v", err)
+			// Unrecorded, uninstall --hooks would never find it.
+			s.dropHook(t, id)
+			if derr := g.deleteHook(context.Background(), t, id, url); derr != nil && !errors.Is(derr, errHookNotFound) {
+				s.hookFail("webhooks: %s failed: recording hook %d: %v; deleting it failed too (%v), so it is on GitHub and not recorded: delete it with %s", t, id, err, derr, deleteHint(t, id))
+				return ExitOK
+			}
+			s.hookFail("webhooks: %s failed: recording hook %d: %v; deleted it", t, id, err)
+			return ExitOK
 		}
 	}
 	ok, why, err := s.verify(ctx, g, t, id)
@@ -299,7 +311,9 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 // rollbackHook deletes a hook this run created and drops it from the state
 // file. A failed delete keeps the record, so uninstall --hooks can retry.
 func (s *setupRun) rollbackHook(g gh, t target, id int64, url string) string {
-	if err := g.deleteHook(context.Background(), t, id, url); err != nil {
+	// A 404 here means gone: this run created the hook, so the token could
+	// manage it moments ago.
+	if err := g.deleteHook(context.Background(), t, id, url); err != nil && !errors.Is(err, errHookNotFound) {
 		return fmt.Sprintf("deleting it failed (%v); it stays recorded for gh-run-tap uninstall --hooks", err)
 	}
 	s.dropHook(t, id)
@@ -307,6 +321,46 @@ func (s *setupRun) rollbackHook(g gh, t target, id int64, url string) string {
 		s.e.logf("gh-run-tap setup: %v", err)
 	}
 	return "deleted it"
+}
+
+// pruneHooks compares the records for t with its hook list. A record whose
+// hook the list does not hold is dropped: the list read, so the hook is
+// gone. A hook an earlier run created that no longer posts to url is
+// reported and left, since another tool may still use it; only its delete
+// command is printed. A dry run reports the drop and writes nothing.
+func (s *setupRun) pruneHooks(g gh, t target, url string, hs []hook) {
+	listed := map[int64]hook{}
+	for _, h := range hs {
+		listed[h.ID] = h
+	}
+	var gone []int64
+	for _, r := range s.st.Hooks {
+		if r.Scope != t.scope || !strings.EqualFold(r.Target, t.name) {
+			continue
+		}
+		h, ok := listed[r.ID]
+		switch {
+		case !ok:
+			gone = append(gone, r.ID)
+		case r.Created && !sameURL(h.Config.URL, url):
+			s.note("webhooks: %s: hook %d, which setup created, posts to another URL than %s; left on GitHub. Delete it with %s",
+				t, r.ID, displayURL(url), deleteHint(t, r.ID))
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	if s.o.dryRun {
+		s.plan("webhooks: %s: hooks %s are recorded but no longer on GitHub; would drop their records", t, joinIDs(gone))
+		return
+	}
+	for _, id := range gone {
+		s.dropHook(t, id)
+	}
+	s.note("webhooks: %s: hooks %s are recorded but no longer on GitHub; dropped their records", t, joinIDs(gone))
+	if err := s.saveState(); err != nil {
+		s.e.logf("gh-run-tap setup: %v", err)
+	}
 }
 
 // hookPlan prints what S6 and S7 would do for t. The list GET above is the
