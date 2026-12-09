@@ -29,7 +29,7 @@ gh-run-tap serve [--port 18470] [--allow-host <tunnel hostname>] [--socket ~/.gh
 
 The receiver listens on `127.0.0.1:18470` at `/webhook` and accepts only `127.0.0.1:<port>` and `localhost:<port>` as `Host` unless `--allow-host` adds one. The socket is `~/.gh-run-tap/tap.sock`, mode 0600 in a 0700 directory.
 
-To load the channel in an interactive Claude Code session, install the plugin from this repository's marketplace and start Claude Code with `--dangerously-load-development-channels server:gh-run-tap`. The plugin's launcher looks for `gh-run-tap` in `GH_RUN_TAP_BIN`, `PATH`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+To load the channel in an interactive Claude Code session, add `gh-run-tap mcp` as an MCP server named `gh-run-tap` and start Claude Code with `--dangerously-load-development-channels server:gh-run-tap` (spec section 5). The plugin in `plugins/gh-run-tap` is the route for sessions started with `-p` or the Agent SDK, which ignore that flag: it needs a managed settings file that allows the plugin's channel and `--channels plugin:gh-run-tap@gh-run-tap`, and that combination has not been tested yet (spec section 11, item 7). The plugin's launcher looks for `gh-run-tap` in `GH_RUN_TAP_BIN`, `PATH`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
 
 Tunnel recipes (smee-client, cloudflared, Tailscale Funnel) come after the live tests in section 11 of the spec, since whether each tunnel passes the body byte-identical, and which `Host` it sends, is not yet known.
 
