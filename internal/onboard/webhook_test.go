@@ -1056,7 +1056,7 @@ func TestDoctorHooks(t *testing.T) {
 		h := withURL(t)
 		r := remote(h)
 		wantStatus(t, r, "D10", StatusOK, "")
-		if len(r.Checks) != 9 {
+		if len(r.Checks) != 10 {
 			t.Errorf("%d checks", len(r.Checks))
 		}
 	})

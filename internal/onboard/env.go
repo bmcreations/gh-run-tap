@@ -83,7 +83,15 @@ type Env struct {
 }
 
 // Paths under Env.Home.
-func (e *Env) dir() string           { return filepath.Join(e.Home, ".gh-run-tap") }
+func (e *Env) dir() string { return filepath.Join(e.Home, ".gh-run-tap") }
+
+// tilde shows a path under the home directory as ~/..., for messages.
+func (e *Env) tilde(p string) string {
+	if rel, err := filepath.Rel(e.Home, p); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, "../") {
+		return "~/" + rel
+	}
+	return p
+}
 func (e *Env) statePath() string     { return filepath.Join(e.dir(), "setup.json") }
 func (e *Env) lockPath() string      { return filepath.Join(e.dir(), "setup.lock") }
 func (e *Env) logPath() string       { return filepath.Join(e.dir(), "serve.log") }
