@@ -3,6 +3,7 @@ package onboard
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -188,8 +189,8 @@ func TestSetupSkillOverwrite(t *testing.T) {
 		if err := os.Symlink(target, p); err != nil {
 			t.Fatal(err)
 		}
-		if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
-			t.Fatalf("exit %d\n%s", code, h.stderr)
+		if code := h.setup("--non-interactive", "--skill"); code != ExitFailed {
+			t.Fatalf("exit %d, want %d\n%s", code, ExitFailed, h.stderr)
 		}
 		if b, _ := os.ReadFile(target); !bytes.Equal(b, old) {
 			t.Error("wrote through the symlink")
@@ -229,8 +230,35 @@ func TestSetupSkillWriteFails(t *testing.T) {
 	}
 }
 
-// D9 passes when a copy matches the embedded skill and warns, without
-// failing, when none is found or a copy differs.
+// pluginCopy installs a fake Claude Code plugin under ~/claude-config whose
+// SKILL.md holds body, and returns that file's path.
+func pluginCopy(t *testing.T, h *harness, body []byte) string {
+	t.Helper()
+	cfg := filepath.Join(h.home, "claude-config")
+	h.env.Getenv = func(k string) string {
+		if k == "CLAUDE_CONFIG_DIR" {
+			return cfg
+		}
+		return ""
+	}
+	install := filepath.Join(cfg, "plugins", "cache", "gh-run-tap", "gh-run-tap", "abc123")
+	p := filepath.Join(install, "skills", "gh-run-tap", "SKILL.md")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, body, 0o644)
+	idx, _ := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"gh-run-tap@gh-run-tap": []map[string]any{{"scope": "user", "installPath": install}},
+			"other@elsewhere":       []map[string]any{{"scope": "user", "installPath": "/nowhere"}},
+		},
+	})
+	os.WriteFile(filepath.Join(cfg, "plugins", "installed_plugins.json"), idx, 0o644)
+	return p
+}
+
+// D9 passes when a copy matches the embedded skill and only the plugin
+// copy differs. It warns, without failing, when none is found, none
+// matches, or a copy outside the plugin differs.
 func TestDoctorSkill(t *testing.T) {
 	t.Run("absent", func(t *testing.T) {
 		h := configured(t, "linux")
@@ -269,25 +297,7 @@ func TestDoctorSkill(t *testing.T) {
 	})
 	t.Run("plugin copy", func(t *testing.T) {
 		h := configured(t, "linux")
-		cfg := filepath.Join(h.home, "claude-config")
-		h.env.Getenv = func(k string) string {
-			if k == "CLAUDE_CONFIG_DIR" {
-				return cfg
-			}
-			return ""
-		}
-		install := filepath.Join(cfg, "plugins", "cache", "gh-run-tap", "gh-run-tap", "abc123")
-		p := filepath.Join(install, "skills", "gh-run-tap", "SKILL.md")
-		os.MkdirAll(filepath.Dir(p), 0o755)
-		os.WriteFile(p, skills.Skill(), 0o644)
-		idx, _ := json.Marshal(map[string]any{
-			"version": 2,
-			"plugins": map[string]any{
-				"gh-run-tap@gh-run-tap": []map[string]any{{"scope": "user", "installPath": install}},
-				"other@elsewhere":       []map[string]any{{"scope": "user", "installPath": "/nowhere"}},
-			},
-		})
-		os.WriteFile(filepath.Join(cfg, "plugins", "installed_plugins.json"), idx, 0o644)
+		p := pluginCopy(t, h, skills.Skill())
 		wantStatus(t, h.report(), "D9", StatusOK, "matches this build: ~/claude-config/plugins/cache")
 
 		os.WriteFile(p, []byte("older plugin\n"), 0o644)
@@ -295,6 +305,41 @@ func TestDoctorSkill(t *testing.T) {
 		wantStatus(t, r, "D9", StatusWarn, "differs from this build")
 		if c := check(t, r, "D9"); !strings.Contains(c.Fix, "update whichever is older") {
 			t.Errorf("fix = %q", c.Fix)
+		}
+	})
+	// The plugin tracks commits and the binary embeds the skill at release,
+	// so a plugin copy that differs is fine while an installed copy matches.
+	t.Run("only the plugin copy differs", func(t *testing.T) {
+		h := configured(t, "linux")
+		if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stderr)
+		}
+		pluginCopy(t, h, []byte("newer plugin\n"))
+		r := h.report()
+		wantStatus(t, r, "D9", StatusOK, "matches this build: ~/.agents/skills/gh-run-tap/SKILL.md")
+		c := check(t, r, "D9")
+		if !strings.Contains(c.Detail, "differs from this build: ~/claude-config/plugins/cache") {
+			t.Errorf("detail = %q", c.Detail)
+		}
+		if c.Fix != "" {
+			t.Errorf("fix = %q", c.Fix)
+		}
+	})
+	t.Run("installed copy edited, plugin matches", func(t *testing.T) {
+		h := configured(t, "linux")
+		if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stderr)
+		}
+		pluginCopy(t, h, skills.Skill())
+		os.WriteFile(h.skillFile(), []byte("edited\n"), 0o644)
+		r := h.report()
+		wantStatus(t, r, "D9", StatusWarn, "differs from this build: ~/.agents/skills/gh-run-tap/SKILL.md")
+		c := check(t, r, "D9")
+		if !strings.Contains(c.Fix, "updates a copy it wrote and leaves an edited one") {
+			t.Errorf("fix = %q", c.Fix)
+		}
+		if strings.Contains(c.Fix, "different versions") {
+			t.Errorf("fix blames the plugin: %q", c.Fix)
 		}
 	})
 	t.Run("unreadable plugin index", func(t *testing.T) {
@@ -413,5 +458,186 @@ func TestSetupSkillDryRunAsks(t *testing.T) {
 	}
 	if !strings.Contains(h.stdout.String(), "skill: would ask before writing ~/.agents/skills/gh-run-tap/SKILL.md (default yes)") {
 		t.Errorf("plan:\n%s", h.stdout)
+	}
+}
+
+// S8 counts a target it cannot use as a failed step when the person asked
+// for the skill, by flag or on a terminal, and S9 exits 1. Under
+// --non-interactive without a skill flag nothing is written, so the target
+// is only reported.
+func TestSetupSkillUnusable(t *testing.T) {
+	// symlinked returns a harness whose default skill path is a symlink.
+	symlinked := func(t *testing.T) *harness {
+		t.Helper()
+		h := configured(t, "linux")
+		p := h.skillFile()
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.Symlink(filepath.Join(h.home, "elsewhere.md"), p); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	t.Run("skill-dir target", func(t *testing.T) {
+		h := configured(t, "linux")
+		extra := filepath.Join(h.home, "agent", "skills")
+		p := filepath.Join(extra, "gh-run-tap", "SKILL.md")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.Symlink(filepath.Join(h.home, "elsewhere.md"), p); err != nil {
+			t.Fatal(err)
+		}
+		if code := h.setup("--non-interactive", "--skill-dir", extra); code != ExitFailed {
+			t.Fatalf("exit %d, want %d\n%s", code, ExitFailed, h.stdout)
+		}
+		wantSkill(t, h.skillFile())
+		out := h.stdout.String()
+		if !strings.Contains(out, "skill: left ~/agent/skills/gh-run-tap/SKILL.md") {
+			t.Errorf("unusable target not reported:\n%s", out)
+		}
+		if !strings.Contains(out, "D9") {
+			t.Errorf("doctor did not run:\n%s", out)
+		}
+	})
+	t.Run("interactive", func(t *testing.T) {
+		h := symlinked(t)
+		// Only the public URL prompt: nothing would be written, so S8
+		// does not ask.
+		h.interactive("")
+		if code := h.setup(); code != ExitFailed {
+			t.Fatalf("exit %d, want %d\n%s", code, ExitFailed, h.stdout)
+		}
+		if !strings.Contains(h.stdout.String(), "skill: left") {
+			t.Errorf("unusable target not reported:\n%s", h.stdout)
+		}
+	})
+	t.Run("non-interactive without a skill flag", func(t *testing.T) {
+		h := symlinked(t)
+		if code := h.setup("--non-interactive"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stdout)
+		}
+		if !strings.Contains(h.stdout.String(), "skill: left") {
+			t.Errorf("unusable target not reported:\n%s", h.stdout)
+		}
+	})
+}
+
+// Without --skill, S8 reports a stale copy setup wrote and leaves it.
+func TestSetupSkillStaleWithoutFlag(t *testing.T) {
+	h := configured(t, "linux")
+	p := h.skillFile()
+	old := []byte("old\n")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, old, 0o644)
+	st := h.state()
+	st.Skills = []SkillState{{Path: p, SHA256: sha256Hex(old)}}
+	if err := writeState(h.statePath(), st); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.setup("--non-interactive"); code != ExitOK {
+		t.Fatalf("exit %d\n%s", code, h.stdout)
+	}
+	if b, _ := os.ReadFile(p); !bytes.Equal(b, old) {
+		t.Error("stale copy overwritten without --skill")
+	}
+	if !strings.Contains(h.stdout.String(), "skill: ~/.agents/skills/gh-run-tap/SKILL.md is out of date; pass --skill to update it") {
+		t.Errorf("summary:\n%s", h.stdout)
+	}
+}
+
+// A --skill-dir equal to the default root is one target, written and
+// recorded once.
+func TestSetupSkillDirIsDefault(t *testing.T) {
+	h := configured(t, "linux")
+	root := filepath.Join(h.home, ".agents", "skills")
+	if code := h.setup("--non-interactive", "--skill-dir", root); code != ExitOK {
+		t.Fatalf("exit %d\n%s", code, h.stdout)
+	}
+	wantSkill(t, h.skillFile())
+	if n := len(h.state().Skills); n != 1 {
+		t.Errorf("%d records, want 1: %+v", n, h.state().Skills)
+	}
+	if n := strings.Count(h.stdout.String(), "skill: installed"); n != 1 {
+		t.Errorf("installed %d times:\n%s", n, h.stdout)
+	}
+}
+
+// A copy that already holds the embedded bytes under a stale record gets
+// its record refreshed, with or without --skill, so uninstall can remove
+// it later.
+func TestSetupSkillRecordRefresh(t *testing.T) {
+	h := configured(t, "linux")
+	p := h.skillFile()
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, skills.Skill(), 0o644)
+	st := h.state()
+	st.Skills = []SkillState{{Path: p, SHA256: sha256Hex([]byte("old\n"))}}
+	if err := writeState(h.statePath(), st); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.setup("--non-interactive"); code != ExitOK {
+		t.Fatalf("exit %d\n%s", code, h.stdout)
+	}
+	if sum, _ := recorded(h, p); sum != sha256Hex(skills.Skill()) {
+		t.Errorf("record = %q", sum)
+	}
+}
+
+// Uninstall removes the gh-run-tap directory setup made when the skill
+// was its only file, and leaves the directory, and the exit code, alone
+// when something else is in it.
+func TestUninstallSkillDir(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		other bool
+	}{{"empty", false}, {"holds another file", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := configured(t, "linux")
+			if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
+				t.Fatalf("exit %d\n%s", code, h.stderr)
+			}
+			dir := filepath.Dir(h.skillFile())
+			if tc.other {
+				os.WriteFile(filepath.Join(dir, "notes.md"), []byte("mine\n"), 0o644)
+			}
+			if code := h.uninstall("--non-interactive", "--skill"); code != ExitOK {
+				t.Fatalf("exit %d\n%s", code, h.output())
+			}
+			if exists(h.skillFile()) {
+				t.Error("skill not removed")
+			}
+			if exists(dir) != tc.other {
+				t.Errorf("%s exists = %v, want %v", dir, exists(dir), tc.other)
+			}
+			if !exists(filepath.Dir(dir)) {
+				t.Error("removed the skills root")
+			}
+		})
+	}
+}
+
+// failAfter returns data, then err.
+type failAfter struct {
+	data []byte
+	err  error
+}
+
+func (r *failAfter) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// A read error is returned, not the hash of what was read before it.
+func TestReaderSHA256Error(t *testing.T) {
+	boom := errors.New("boom")
+	sum, err := readerSHA256(&failAfter{data: []byte("partial"), err: boom})
+	if !errors.Is(err, boom) || sum != "" {
+		t.Errorf("readerSHA256 = %q, %v", sum, err)
+	}
+	sum, err = readerSHA256(bytes.NewReader([]byte("whole")))
+	if err != nil || sum != sha256Hex([]byte("whole")) {
+		t.Errorf("readerSHA256 = %q, %v", sum, err)
 	}
 }

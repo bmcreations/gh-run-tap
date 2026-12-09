@@ -95,8 +95,10 @@ func (s *setupRun) classifySkill(path, want string) skillTarget {
 
 // skillStep is S8 (slice 3 spec sections 3.4 and 4.2): write the embedded
 // skill to ~/.agents/skills and each --skill-dir. It asks only when a file
-// would be written. A failed write is reported, the run continues, and S9
-// exits 1.
+// would be written. A failed write, or a target that is not a regular
+// file or cannot be read, is reported, the run continues, and S9 exits 1.
+// The one exception is --non-interactive without --skill or --skill-dir,
+// which installs nothing by design and only reports such a target.
 func (s *setupRun) skillStep(ctx context.Context) {
 	body := skills.Skill()
 	want := sha256Hex(body)
@@ -118,7 +120,8 @@ func (s *setupRun) skillStep(ctx context.Context) {
 			pending++
 		}
 	}
-	confirmed := s.o.skill || len(s.o.skillDirs) > 0
+	asked := s.o.skill || len(s.o.skillDirs) > 0
+	confirmed := asked
 	if pending > 0 && !confirmed && s.interactive() {
 		confirmed = s.ask.ask(fmt.Sprintf("Install the agent skill to %s?", s.e.tilde(targets[0].path)), true)
 		if ctx.Err() != nil {
@@ -141,6 +144,9 @@ func (s *setupRun) skillStep(ctx context.Context) {
 			s.note("skill: left %s: setup did not write it", s.e.tilde(t.path))
 		case skillUnusable:
 			s.note("skill: left %s: %v", s.e.tilde(t.path), t.err)
+			if asked || s.interactive() {
+				s.skillFailed = true
+			}
 		case skillWrite, skillUpdate:
 			done := "installed"
 			if t.action == skillUpdate {
@@ -218,7 +224,9 @@ func (e *Env) pluginSkillCopies() []string {
 }
 
 // D9: the plugin copy or an installed copy exists and matches the
-// embedded file. It never fails.
+// embedded file. It is ok when a copy matches and only the plugin copy
+// differs, and warns when no copy exists, none matches, a recorded copy is
+// gone, or a copy outside the plugin differs. It never fails.
 func (d *doctor) skill() Check {
 	c := Check{ID: "D9", Name: "skill", Status: StatusOK}
 	want := sha256Hex(skills.Skill())
@@ -281,13 +289,19 @@ func (d *doctor) skill() Check {
 		c.Status = StatusWarn
 		parts = append(parts, "no installed copy found")
 		fixes = append(fixes, "run gh-run-tap setup --skill, or install the Claude Code plugin with /plugin install gh-run-tap@gh-run-tap")
-	case len(differ) > 0 || len(gone) > 0:
+	case installedDiffers || len(gone) > 0 || len(match) == 0:
 		c.Status = StatusWarn
 	}
 	if installedDiffers {
 		fixes = append(fixes, "gh-run-tap setup --skill updates a copy it wrote and leaves an edited one; delete an edited copy first to replace it")
 	}
-	if pluginDiffers {
+	switch {
+	case pluginDiffers && c.Status == StatusOK:
+		// The plugin tracks commits and the binary embeds the skill at its
+		// release, so a plugin copy that differs is expected while another
+		// copy matches.
+		parts = append(parts, "the plugin tracks the repository and this binary embeds the skill at release")
+	case pluginDiffers:
 		fixes = append(fixes, "the plugin and this binary are from different versions; update whichever is older")
 	}
 	if len(gone) > 0 && len(fixes) == 0 {

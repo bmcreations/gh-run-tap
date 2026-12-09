@@ -7,11 +7,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"github.com/bmcreations/gh-run-tap/internal/secret"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
+	"github.com/bmcreations/gh-run-tap/plugins/gh-run-tap/skills"
 )
 
 type uninstallOpts struct {
@@ -309,11 +312,20 @@ func (u *uninstallRun) skills(ctx context.Context) {
 				continue
 			}
 			u.note("skill: removed %s", s.Path)
+			// setup created the gh-run-tap directory for the file. Remove
+			// it when nothing else is in it; a directory that still holds
+			// files is left as it is.
+			if dir := filepath.Dir(s.Path); filepath.Base(dir) == skills.Name {
+				_ = os.Remove(dir)
+			}
 		}
 	}
 	u.st.Skills = kept
 }
 
+// fileSHA256 hashes the regular file at p without following a symlink. A
+// read error is returned rather than the hash of a partial read, so a
+// caller leaves the file and reports it.
 func fileSHA256(p string) (string, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -327,14 +339,13 @@ func fileSHA256(p string) (string, error) {
 	if !fi.Mode().IsRegular() {
 		return "", errors.New("not a regular file")
 	}
+	return readerSHA256(f)
+}
+
+func readerSHA256(r io.Reader) (string, error) {
 	h := sha256.New()
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := f.Read(buf)
-		h.Write(buf[:n])
-		if err != nil {
-			break
-		}
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
