@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 )
@@ -110,8 +111,12 @@ func toolError(c sysexec.Cmd, res sysexec.Result, err error) error {
 // systemctl is-active: 0 active; 3 inactive or failed; 4 no such unit.
 // Anything else, or a failure to run, means no user manager answered.
 func (m *manager) loaded(ctx context.Context) (bool, error) {
+	return m.loadedWithin(ctx, ToolTimeout)
+}
+
+func (m *manager) loadedWithin(ctx context.Context, d time.Duration) (bool, error) {
 	c := m.probeCmd()
-	res, err := m.env.run(ctx, c)
+	res, err := m.env.runWithin(ctx, c, d)
 	if m.kind == kindLaunchd {
 		if err != nil {
 			return false, toolError(c, res, err)
@@ -130,25 +135,60 @@ func (m *manager) loaded(ctx context.Context) (bool, error) {
 	return false, ErrNoUserManager
 }
 
+// busFailure matches systemctl's output when it cannot reach a user
+// manager: no D-Bus session, no XDG_RUNTIME_DIR, no login session.
+var busFailure = regexp.MustCompile(`(?i)failed to connect to bus|no medium found|xdg_runtime_dir|dbus_session_bus_address|d-bus`)
+
 func (m *manager) runAll(ctx context.Context, cmds []sysexec.Cmd) error {
 	for _, c := range cmds {
 		res, err := m.env.run(ctx, c)
 		if err != nil || res.ExitCode != 0 {
-			err = toolError(c, res, err)
-			if m.kind == kindSystemd {
-				err = fmt.Errorf("%w\n%v", err, ErrNoUserManager)
+			terr := toolError(c, res, err)
+			// The --no-service hint fits only when no user manager
+			// answered; a unit that fails to start needs its own fix.
+			if m.kind == kindSystemd && (err != nil || busFailure.Match(res.Stderr) || busFailure.Match(res.Stdout)) {
+				terr = fmt.Errorf("%w\n%v", terr, ErrNoUserManager)
 			}
-			return err
+			return terr
 		}
 	}
 	return nil
+}
+
+// unload stops the unit and, on systemd, disables it, whatever state it
+// is in: a unit in a restart loop or stopped after a failure is not
+// active but is still enabled. On systemd a unit that is not loaded
+// counts as unloaded.
+func (m *manager) unload(ctx context.Context) error {
+	if m.kind == kindLaunchd {
+		return m.runAll(ctx, m.stopCmds())
+	}
+	for _, c := range m.stopCmds() {
+		res, err := m.env.run(ctx, c)
+		if err == nil && (res.ExitCode == 0 || notLoaded(res)) {
+			continue
+		}
+		return m.runAll(ctx, []sysexec.Cmd{c})
+	}
+	return nil
+}
+
+// notLoaded is systemctl's answer for a unit it does not know: exit 5,
+// or a message saying so.
+func notLoaded(res sysexec.Result) bool {
+	if res.ExitCode == 5 {
+		return true
+	}
+	msg := strings.ToLower(string(res.Stderr))
+	return strings.Contains(msg, "not loaded") || strings.Contains(msg, "does not exist")
 }
 
 func (m *manager) start(ctx context.Context) error { return m.runAll(ctx, m.startCmds()) }
 
 // stop unloads the unit and, for launchd, waits until print no longer
 // finds it, since a bootstrap right after a bootout can fail while the
-// old job is still being torn down.
+// old job is still being torn down. The wait is ReadyTimeout in all,
+// prints included.
 func (m *manager) stop(ctx context.Context) error {
 	if err := m.runAll(ctx, m.stopCmds()); err != nil {
 		return err
@@ -156,15 +196,25 @@ func (m *manager) stop(ctx context.Context) error {
 	if m.kind != kindLaunchd {
 		return nil
 	}
+	deadline := m.env.Now().Add(ReadyTimeout)
 	for i := 0; i < ReadyProbes; i++ {
-		if on, err := m.loaded(ctx); err == nil && !on {
+		left := deadline.Sub(m.env.Now())
+		if left <= 0 {
+			break
+		}
+		if i > 0 {
+			if err := m.env.Sleep(context.WithoutCancel(ctx), min(ReadyPoll, left)); err != nil {
+				return err
+			}
+			if left = deadline.Sub(m.env.Now()); left <= 0 {
+				break
+			}
+		}
+		if on, err := m.loadedWithin(ctx, left); err == nil && !on {
 			return nil
 		}
-		if err := m.env.Sleep(context.WithoutCancel(ctx), ReadyPoll); err != nil {
-			return err
-		}
 	}
-	return fmt.Errorf("launchctl still lists %s after bootout", Label)
+	return fmt.Errorf("launchctl still lists %s %v after bootout", Label, ReadyTimeout)
 }
 
 func (m *manager) afterRemove(ctx context.Context) error {
@@ -174,6 +224,8 @@ func (m *manager) afterRemove(ctx context.Context) error {
 // svcStatus is what doctor's D5 reports.
 type svcStatus struct {
 	loaded   bool
+	enabled  bool   // systemd: the unit file is enabled
+	state    string // systemd: ActiveState, e.g. failed or activating
 	lastExit string // "" when unknown
 }
 
@@ -197,7 +249,7 @@ func (m *manager) status(ctx context.Context) (svcStatus, error) {
 		}
 		return st, nil
 	}
-	c := m.user("show", UnitName, "--property=LoadState,ActiveState,ExecMainStatus")
+	c := m.user("show", UnitName, "--property=LoadState,ActiveState,UnitFileState,ExecMainStatus")
 	res, err := m.env.run(ctx, c)
 	if err != nil || res.ExitCode != 0 {
 		return svcStatus{}, ErrNoUserManager
@@ -209,7 +261,12 @@ func (m *manager) status(ctx context.Context) (svcStatus, error) {
 			props[k] = v
 		}
 	}
-	return svcStatus{loaded: props["ActiveState"] == "active", lastExit: props["ExecMainStatus"]}, nil
+	return svcStatus{
+		loaded:   props["ActiveState"] == "active",
+		enabled:  strings.HasPrefix(props["UnitFileState"], "enabled"),
+		state:    props["ActiveState"],
+		lastExit: props["ExecMainStatus"],
+	}, nil
 }
 
 // describe prints a command as an argv list for --dry-run.

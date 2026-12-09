@@ -109,7 +109,7 @@ func runDoctor(ctx context.Context, e *Env, o doctorOpts) Report {
 		d.commands(),
 		d.secret(),
 		d.secretFile(),
-		d.service(ctx),
+		d.stateNote(d.service(ctx)),
 		d6,
 		d.receiver(status),
 	}
@@ -318,7 +318,24 @@ func (d *doctor) describeMode(p string, fi os.FileInfo) string {
 	return p + " is 0700"
 }
 
+// stateNote adds an unreadable setup.json to D5, since the state file
+// records the service. It raises ok to warn and never lowers a fail.
+func (d *doctor) stateNote(c Check) Check {
+	if d.stErr == nil {
+		return c
+	}
+	c.Detail += "; setup.json was not read: " + d.stErr.Error()
+	if c.Status == StatusOK {
+		c.Status = StatusWarn
+	}
+	if c.Fix == "" {
+		c.Fix = "move " + d.e.statePath() + " aside and run gh-run-tap setup"
+	}
+	return c
+}
+
 // D5: the unit is present, equal to what setup renders, and loaded.
+// Under setup --no-service there is no unit to check, so D5 warns.
 func (d *doctor) service(ctx context.Context) Check {
 	c := Check{ID: "D5", Name: "service"}
 	if d.mgr == nil {
@@ -329,6 +346,10 @@ func (d *doctor) service(ctx context.Context) Check {
 	m := d.mgr
 	have, err := os.ReadFile(m.path)
 	if errors.Is(err, os.ErrNotExist) {
+		if d.st.ServiceSkipped {
+			c.Status, c.Detail = StatusWarn, "skipped (--no-service)"
+			return c
+		}
 		c.Status, c.Detail, c.Fix = StatusFail, m.path+" is absent", "run gh-run-tap setup"
 		return c
 	}
@@ -345,6 +366,12 @@ func (d *doctor) service(ctx context.Context) Check {
 		c.Status = StatusFail
 		c.Detail = m.path + " is present but not loaded"
 		c.Fix = "run gh-run-tap setup to load it"
+		if st.enabled {
+			// Enabled but not active: systemd keeps restarting it, or
+			// gave up after a failure.
+			c.Detail = fmt.Sprintf("%s is enabled but not active (restart loop?); state %s", UnitName, st.state)
+			c.Fix = "read the log at " + d.e.logPath() + ", or journalctl --user -u " + UnitName
+		}
 		if st.lastExit != "" {
 			c.Detail += "; last exit status " + st.lastExit
 		}
@@ -397,6 +424,9 @@ func (d *doctor) daemon(ctx context.Context) (*hub.Status, Check) {
 		c.Status = StatusFail
 		c.Detail = fmt.Sprintf("no answer on %s: %v", sock, err)
 		c.Fix = "check D5 and the log at " + d.e.logPath()
+		if d.st.ServiceSkipped {
+			c.Fix = "setup ran with --no-service: start gh-run-tap serve yourself"
+		}
 		return nil, c
 	}
 	c.Status, c.Detail = StatusOK, "answered on "+sock

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -34,10 +35,13 @@ const (
 const (
 	// ToolTimeout bounds each launchctl, systemctl and security run.
 	ToolTimeout = 10 * time.Second
-	// ReadyPoll and ReadyProbes are the readiness wait after a start:
-	// every 250 ms, at most 40 probes, so 10 s.
-	ReadyPoll   = 250 * time.Millisecond
-	ReadyProbes = 40
+	// ReadyPoll, ReadyProbes and ReadyTimeout are the readiness wait
+	// after a start: a probe every 250 ms, at most 40 probes, and 10 s in
+	// all however long each probe takes. The launchd stop poll uses the
+	// same bound.
+	ReadyPoll    = 250 * time.Millisecond
+	ReadyProbes  = 40
+	ReadyTimeout = 10 * time.Second
 	// ProbeTimeout is doctor's socket probe (D6).
 	ProbeTimeout = 2 * time.Second
 	// LogTailLines is how much of serve.log a failed start prints.
@@ -49,9 +53,10 @@ type Env struct {
 	Home string
 	UID  int
 	GOOS string
-	// TempDir is the system temporary directory; a binary under it is
-	// refused as a service target.
-	TempDir string
+	// TempDirs are temporary directories: os.TempDir(), /tmp and
+	// /var/tmp on a real machine. A binary under any of them is refused
+	// as a service target.
+	TempDirs []string
 
 	Now    func() time.Time
 	Sleep  func(ctx context.Context, d time.Duration) error
@@ -102,11 +107,18 @@ func (e *Env) storedSecret() (string, error) {
 // run runs one program with ToolTimeout. The timeout hangs off a context
 // that a signal does not cancel, so a rollback after SIGINT still runs.
 func (e *Env) run(ctx context.Context, c sysexec.Cmd) (sysexec.Result, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ToolTimeout)
+	return e.runWithin(ctx, c, ToolTimeout)
+}
+
+// runWithin is run with a shorter bound than ToolTimeout, for polls that
+// share one overall deadline.
+func (e *Env) runWithin(ctx context.Context, c sysexec.Cmd, d time.Duration) (sysexec.Result, error) {
+	d = min(d, ToolTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d)
 	defer cancel()
 	res, err := e.Runner.Run(ctx, c)
 	if errors.Is(err, context.DeadlineExceeded) {
-		return res, fmt.Errorf("%s did not finish within %v", filepath.Base(c.Path), ToolTimeout)
+		return res, fmt.Errorf("%s did not finish within %v", filepath.Base(c.Path), d)
 	}
 	return res, err
 }
@@ -143,10 +155,58 @@ func SleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// DefaultTempDirs are the directories go run, go test and tmp cleaners
+// use; setup refuses a binary under any of them.
+func DefaultTempDirs() []string { return []string{os.TempDir(), "/tmp", "/var/tmp"} }
+
 // prompter asks yes/no questions on stderr and reads answers from stdin.
+// A cancelled ctx (SIGINT, SIGTERM) ends a prompt at once as No, even
+// while the read is blocked: the read runs in a goroutine, and a line
+// that arrives after the signal is ignored.
 type prompter struct {
+	ctx context.Context
 	r   *bufio.Reader
 	out io.Writer
+	// pending carries the result of a read still in flight.
+	pending chan lineResult
+}
+
+type lineResult struct {
+	line string
+	err  error
+}
+
+func newPrompter(ctx context.Context, e *Env) *prompter {
+	return &prompter{ctx: ctx, r: newLineReader(e.Stdin), out: e.Stderr}
+}
+
+// readLine reads one line, or returns ctx's error once ctx is done. After
+// a cancel it never starts another read, so the abandoned read cannot
+// race a new one on the same reader.
+func (p *prompter) readLine() (string, error) {
+	if err := p.ctx.Err(); err != nil {
+		return "", err
+	}
+	if p.pending == nil {
+		ch := make(chan lineResult, 1)
+		go func() {
+			l, err := p.r.ReadString('\n')
+			ch <- lineResult{l, err}
+		}()
+		p.pending = ch
+	}
+	select {
+	case r := <-p.pending:
+		p.pending = nil
+		// select picks at random when both are ready, and an Enter
+		// right after Ctrl-C must not count as an answer.
+		if err := p.ctx.Err(); err != nil {
+			return "", err
+		}
+		return r.line, r.err
+	case <-p.ctx.Done():
+		return "", p.ctx.Err()
+	}
 }
 
 // Attempts is how many unreadable answers a prompt takes before it counts
@@ -155,7 +215,8 @@ const Attempts = 3
 
 // ask returns the answer to question. An empty answer takes def. An
 // answer that is neither yes nor no is asked again, three attempts in
-// all, then counts as No; so does end of input.
+// all, then counts as No; so do end of input and a cancelled ctx. A
+// caller checks ctx after ask before acting on the answer.
 func (p *prompter) ask(question string, def bool) bool {
 	hint := "[y/N]"
 	if def {
@@ -163,7 +224,11 @@ func (p *prompter) ask(question string, def bool) bool {
 	}
 	for i := 0; i < Attempts; i++ {
 		fmt.Fprintf(p.out, "%s %s ", question, hint)
-		line, err := p.r.ReadString('\n')
+		line, err := p.readLine()
+		if p.ctx.Err() != nil {
+			fmt.Fprintln(p.out)
+			return false
+		}
 		if err != nil && line == "" {
 			fmt.Fprintln(p.out)
 			return false

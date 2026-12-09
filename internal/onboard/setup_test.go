@@ -3,12 +3,16 @@ package onboard
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/testkit"
@@ -380,6 +384,20 @@ func TestSetupServiceFailureRollsBack(t *testing.T) {
 			if first < 0 || !unloaded {
 				t.Errorf("the new unit was not unloaded after start: %q", names)
 			}
+			// The previous unit was running, so it is started again from
+			// its restored file after the new one is unloaded.
+			lastStop, lastStart := -1, -1
+			for i, c := range names {
+				if strings.HasPrefix(c, stop) {
+					lastStop = i
+				}
+				if strings.HasPrefix(c, start) {
+					lastStart = i
+				}
+			}
+			if lastStart < lastStop || lastStart == first || !h.sys.loaded {
+				t.Errorf("the previous unit was not started again: loaded %v, calls %q", h.sys.loaded, names)
+			}
 			if n := strings.Count(h.stderr.String(), "  log line "); n != LogTailLines {
 				t.Errorf("printed %d log lines, want %d:\n%s", n, LogTailLines, h.stderr)
 			}
@@ -431,23 +449,149 @@ func TestSetupNoUserManager(t *testing.T) {
 	}
 }
 
+// --no-service is recorded, so S9's doctor warns on D5 instead of
+// failing. D6 still fails while no daemon answers, with a fix that says
+// to start one; once one answers, setup exits 0.
 func TestSetupNoService(t *testing.T) {
 	h := newHarness(t, "linux")
-	code := h.setup("--non-interactive", "--no-service")
-	// doctor fails D5 and D6 with no service, so setup exits 1.
-	if code != ExitFailed {
-		t.Fatalf("exit %d", code)
+	if code := h.setup("--non-interactive", "--no-service"); code != ExitFailed {
+		t.Fatalf("no daemon: exit %d", code)
 	}
 	for _, c := range h.callNames() {
 		if strings.Contains(c, "enable") || strings.Contains(c, "daemon-reload") {
 			t.Errorf("service call with --no-service: %s", c)
 		}
 	}
-	if h.state().Service != nil {
-		t.Error("service recorded")
+	if st := h.state(); st.Service != nil || !st.ServiceSkipped {
+		t.Errorf("state = %+v", st)
 	}
 	if _, err := os.Stat(h.secretPath()); err != nil {
 		t.Errorf("secret step did not run: %v", err)
+	}
+	out := h.stdout.String()
+	if !strings.Contains(out, "warn D5 service: skipped (--no-service)") || !strings.Contains(out, "start gh-run-tap serve yourself") {
+		t.Errorf("doctor output:\n%s", out)
+	}
+
+	// A daemon started by hand answers.
+	h.env.Probe = func(context.Context, string) (*hub.Status, error) {
+		return &hub.Status{StartedAt: h.now, Rejections: map[string]uint64{}}, nil
+	}
+	h.stdout.Reset()
+	if code := h.setup("--non-interactive", "--no-service"); code != ExitOK {
+		t.Fatalf("daemon answering: exit %d\n%s\n%s", code, h.stdout, h.stderr)
+	}
+
+	// A later run that installs the service clears the skip.
+	h.env.Probe = h.probe
+	if code := h.setup("--non-interactive"); code != ExitOK {
+		t.Fatalf("with the service: exit %d\n%s", code, h.stderr)
+	}
+	if st := h.state(); st.Service == nil || st.ServiceSkipped {
+		t.Errorf("state after installing = %+v", st)
+	}
+}
+
+// A unit that fails to start is not a missing user manager: the error
+// does not suggest --no-service.
+func TestSetupStartFailsNoBusHint(t *testing.T) {
+	h := newHarness(t, "linux")
+	h.writeSecretFile(testkit.Secret)
+	h.sys.failBootstrap = true
+	if code := h.setup("--non-interactive"); code != ExitFailed {
+		t.Fatalf("exit %d", code)
+	}
+	if strings.Contains(h.stderr.String(), "--no-service") {
+		t.Errorf("stderr suggests --no-service for a failed start:\n%s", h.stderr)
+	}
+	if !strings.Contains(h.stderr.String(), "Job failed") {
+		t.Errorf("stderr does not carry systemctl's message:\n%s", h.stderr)
+	}
+}
+
+// Readiness gives up after ReadyTimeout in all, however long each probe
+// takes, not after 40 probes of up to ProbeTimeout each.
+func TestSetupReadinessBounded(t *testing.T) {
+	h := newHarness(t, "linux")
+	h.writeSecretFile(testkit.Secret)
+	probes := 0
+	h.env.Probe = func(context.Context, string) (*hub.Status, error) {
+		probes++
+		h.now = h.now.Add(ProbeTimeout)
+		return nil, errors.New("timeout")
+	}
+	start := h.now
+	if code := h.setup("--non-interactive"); code != ExitFailed {
+		t.Fatalf("exit %d", code)
+	}
+	// S9's doctor probes once more after the rollback.
+	if probes > 7 {
+		t.Errorf("%d probes", probes)
+	}
+	if took := h.now.Sub(start); took > ReadyTimeout+2*ProbeTimeout {
+		t.Errorf("readiness took %v", took)
+	}
+}
+
+// The launchd stop poll is bounded the same way.
+func TestSetupStopPollBounded(t *testing.T) {
+	h := configured(t, "darwin")
+	os.WriteFile(h.unitPath(), []byte("hand-edited\n"), 0o644)
+	prints := 0
+	h.sys.onRun = func(c sysexec.Cmd) {
+		switch c.Args[0] {
+		case "bootout":
+			// launchd keeps listing the job.
+			h.sys.mu.Lock()
+			h.sys.loaded = true
+			h.sys.mu.Unlock()
+		case "print":
+			prints++
+			h.now = h.now.Add(ProbeTimeout)
+		}
+	}
+	start := h.now
+	if code := h.setup("--non-interactive"); code != ExitFailed {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(h.stderr.String(), "still lists") {
+		t.Errorf("stderr:\n%s", h.stderr)
+	}
+	if took := h.now.Sub(start); took > ReadyTimeout+3*ProbeTimeout {
+		t.Errorf("stop poll took %v over %d prints", took, prints)
+	}
+}
+
+// A stop that fails before anything is written starts the previous unit
+// again when the stop took it down.
+func TestSetupFailedStopRestarts(t *testing.T) {
+	for _, goos := range bothOS {
+		t.Run(goos, func(t *testing.T) {
+			h := configured(t, goos)
+			os.WriteFile(h.unitPath(), []byte("hand-edited\n"), 0o644)
+			h.sys.failStop = true
+			if code := h.setup("--non-interactive"); code != ExitFailed {
+				t.Fatalf("exit %d", code)
+			}
+			if !strings.Contains(h.stderr.String(), "stopping the running daemon") {
+				t.Errorf("stderr:\n%s", h.stderr)
+			}
+			if !h.sys.loaded {
+				t.Errorf("the previous unit was left stopped: %q", h.callNames())
+			}
+			if b, _ := os.ReadFile(h.unitPath()); string(b) != "hand-edited\n" {
+				t.Errorf("unit file = %q", b)
+			}
+		})
+	}
+}
+
+func TestDefaultTempDirs(t *testing.T) {
+	got := DefaultTempDirs()
+	for _, want := range []string{os.TempDir(), "/tmp", "/var/tmp"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("DefaultTempDirs() = %q, missing %s", got, want)
+		}
 	}
 }
 
@@ -474,9 +618,15 @@ func TestSetupRefusesTempBinary(t *testing.T) {
 	if err := os.Symlink(h.tmp, link); err != nil {
 		t.Fatal(err)
 	}
-	h.env.TempDir = link
+	h.env.TempDirs = []string{link}
 	if code := h.setup("--non-interactive"); code != ExitFailed {
 		t.Fatalf("through a symlink: exit %d", code)
+	}
+
+	// Every listed directory counts, not only the first.
+	h.env.TempDirs = []string{filepath.Join(t.TempDir(), "elsewhere"), h.tmp}
+	if code := h.setup("--non-interactive"); code != ExitFailed {
+		t.Fatalf("second temp dir: exit %d", code)
 	}
 }
 
@@ -541,6 +691,53 @@ func TestSetupMoveSecretToFile(t *testing.T) {
 	}
 	if st := h.state(); st.SecretStore != StoreFile {
 		t.Errorf("secret_store = %q", st.SecretStore)
+	}
+}
+
+// The S2 prompt already asks to restart the daemon, so S4 does not ask
+// again.
+func TestSetupMoveSecretAsksOnce(t *testing.T) {
+	h := newHarness(t, "darwin")
+	if code := h.setup("--non-interactive"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.stderr)
+	}
+	h.sys.reset()
+	h.stderr.Reset()
+	h.interactive("y")
+	if code := h.setup("--secret-store", "file"); code != ExitOK {
+		t.Fatalf("move: exit %d\n%s\n%s", code, h.stdout, h.stderr)
+	}
+	if n := strings.Count(h.stderr.String(), "[y/N]") + strings.Count(h.stderr.String(), "[Y/n]"); n != 1 {
+		t.Errorf("asked %d questions:\n%s", n, h.stderr)
+	}
+	if h.indexOf("launchctl bootout") < 0 || h.indexOf("launchctl bootstrap") < 0 {
+		t.Errorf("service not restarted: %v", h.callNames())
+	}
+}
+
+// A failed write of the secret file removes what it wrote, and the
+// Keychain item stays.
+func TestSetupMoveSecretPartialWrite(t *testing.T) {
+	h := newHarness(t, "darwin")
+	if code := h.setup("--non-interactive"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.stderr)
+	}
+	orig := writeSecretFile
+	t.Cleanup(func() { writeSecretFile = orig })
+	writeSecretFile = func(f secret.File, value string) error {
+		if err := os.WriteFile(f.Path, []byte(value[:4]), 0o600); err != nil {
+			return err
+		}
+		return errors.New("no space left on device")
+	}
+	if code := h.setup("--non-interactive", "--secret-store", "file"); code != ExitFailed {
+		t.Fatalf("exit %d", code)
+	}
+	if exists(h.secretPath()) {
+		t.Error("a partial secret file was left")
+	}
+	if !h.sys.kcPresent {
+		t.Error("the Keychain item was deleted after a failed copy")
 	}
 }
 
@@ -655,6 +852,44 @@ func TestSetupSignal(t *testing.T) {
 			t.Error("the service step ran after the signal")
 		}
 	})
+}
+
+// Ctrl-C at a prompt ends the run as No, before the step acts: an Enter
+// typed after the signal does not take the default Yes, and a read still
+// blocked does not hold the run open.
+func TestSetupPromptSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block bool
+	}{{"enter after the signal", false}, {"read still blocked", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				h := newHarness(t, "linux")
+				ctx, cancel := context.WithCancel(context.Background())
+				release := make(chan struct{})
+				h.env.StdinTTY = true
+				h.env.Stdin = readFunc(func(p []byte) (int, error) {
+					cancel()
+					if tc.block {
+						<-release
+						return 0, io.EOF
+					}
+					return copy(p, "\n"), nil
+				})
+				code := Setup(ctx, h.env, nil)
+				close(release)
+				if code != ExitSIGINT {
+					t.Fatalf("exit %d, want %d\n%s", code, ExitSIGINT, h.stderr)
+				}
+				if exists(h.secretPath()) {
+					t.Fatal("secret created after Ctrl-C")
+				}
+				if m := h.mutatingCalls(); len(m) != 0 {
+					t.Fatalf("mutating calls after Ctrl-C: %q", m)
+				}
+			}
+		})
+	}
 }
 
 type readFunc func([]byte) (int, error)

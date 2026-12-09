@@ -47,7 +47,7 @@ func Uninstall(ctx context.Context, e *Env, args []string) int {
 	if !o.nonInteractive && !o.dryRun && !e.StdinTTY {
 		return usageError(e.Stderr, "uninstall", "stdin is not a terminal; pass --non-interactive to run without prompts")
 	}
-	u := &uninstallRun{e: e, o: o, ask: &prompter{r: newLineReader(e.Stdin), out: e.Stderr}}
+	u := &uninstallRun{e: e, o: o, ask: newPrompter(ctx, e)}
 	return u.run(ctx)
 }
 
@@ -118,7 +118,10 @@ func (u *uninstallRun) run(ctx context.Context) int {
 	return u.finish(ctx)
 }
 
-// service unloads the unit and removes the unit file.
+// service unloads the unit and removes the unit file. On systemd a
+// present unit file is always disabled, since a unit in a restart loop or
+// stopped after a failure is not active but is still enabled, and its
+// default.target.wants link would outlive the file.
 func (u *uninstallRun) service(ctx context.Context) {
 	m := u.mgr
 	_, statErr := os.Lstat(m.path)
@@ -131,11 +134,12 @@ func (u *uninstallRun) service(ctx context.Context) {
 	}
 	if !present && !loaded {
 		u.note("service: none installed")
-		u.st.Service = nil
+		u.st.Service, u.st.ServiceSkipped = nil, false
 		return
 	}
+	unload := loaded || (present && m.kind == kindSystemd)
 	if u.o.dryRun {
-		if loaded {
+		if unload {
 			for _, c := range m.stopCmds() {
 				u.note("service: run %s", describe(c))
 			}
@@ -148,12 +152,17 @@ func (u *uninstallRun) service(ctx context.Context) {
 		}
 		return
 	}
-	if loaded {
-		if err := m.stop(ctx); err != nil {
-			u.e.logf("gh-run-tap uninstall: stopping the service: %v", err)
-			u.failed = true
-			return
-		}
+	var stopErr error
+	switch {
+	case m.kind == kindSystemd && unload:
+		stopErr = m.unload(ctx)
+	case loaded:
+		stopErr = m.stop(ctx)
+	}
+	if stopErr != nil {
+		u.e.logf("gh-run-tap uninstall: stopping the service: %v", stopErr)
+		u.failed = true
+		return
 	}
 	if present {
 		if err := os.Remove(m.path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -165,7 +174,7 @@ func (u *uninstallRun) service(ctx context.Context) {
 	if err := m.afterRemove(ctx); err != nil {
 		u.e.logf("%v", err)
 	}
-	u.st.Service = nil
+	u.st.Service, u.st.ServiceSkipped = nil, false
 	u.note("service: stopped and removed %s", m.path)
 }
 
@@ -177,6 +186,9 @@ func (u *uninstallRun) skills(ctx context.Context) {
 	want := u.o.skill
 	if !want && u.interactive() {
 		want = u.ask.ask(fmt.Sprintf("Remove the %d installed agent skill file(s)?", len(u.st.Skills)), false)
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	if !want {
 		for _, s := range u.st.Skills {
@@ -237,38 +249,75 @@ func fileSHA256(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// secretStep removes the secret when asked. One setup created goes with
-// --secret or a yes; one it did not create needs a typed confirmation
-// even with --secret, and is left under --non-interactive.
+// secretStep removes the secret when asked. Only the store the state
+// file says setup created goes with --secret or a yes. Any other store
+// holding a secret was made by hand: it needs a typed confirmation even
+// with --secret, and under --non-interactive it is left and reported.
 func (u *uninstallRun) secretStep(ctx context.Context) {
-	stores := u.presentStores()
+	stores, err := u.presentStores()
+	if err != nil {
+		// Unknown is not absent: a locked Keychain must not read as "no
+		// secret" and clear what the state file records.
+		u.e.logf("gh-run-tap uninstall: checking for the secret: %v", err)
+		u.failed = true
+		return
+	}
 	if len(stores) == 0 {
 		u.note("secret: none stored")
 		u.st.SecretStore, u.st.SecretCreated = "", false
 		return
 	}
-	created := u.st.SecretCreated
+	var own, foreign []string
+	for _, s := range stores {
+		if u.st.SecretCreated && s == u.st.SecretStore {
+			own = append(own, s)
+		} else {
+			foreign = append(foreign, s)
+		}
+	}
 	want := u.o.secret
 	if !want && u.interactive() {
 		want = u.ask.ask("Remove the webhook secret? Hooks that use it stop verifying.", false)
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	if !want {
 		u.note("secret: left in %s (pass --secret to remove it)", storeList(stores))
 		return
 	}
-	if !created {
-		switch {
-		case u.o.dryRun:
-			u.note("secret: setup did not create it; uninstall would ask before removing it from %s", storeList(stores))
-			return
-		case !u.interactive():
-			u.note("secret: left in %s: setup did not create it, and --non-interactive cannot confirm removing it", storeList(stores))
-			return
-		case !u.ask.ask("setup did not create this secret. Remove it anyway?", false):
-			u.note("secret: left in %s", storeList(stores))
-			return
-		}
+	if !u.removeStores(own) {
+		return
 	}
+	if !u.o.dryRun {
+		// What setup created is gone, or was gone already.
+		u.st.SecretStore, u.st.SecretCreated = "", false
+	}
+	if len(foreign) == 0 {
+		return
+	}
+	switch {
+	case u.o.dryRun:
+		u.note("secret: setup did not create the one in %s; uninstall would ask before removing it", storeList(foreign))
+		return
+	case !u.interactive():
+		u.note("secret: left in %s: setup did not create it, and --non-interactive cannot confirm removing it", storeList(foreign))
+		return
+	}
+	yes := u.ask.ask(fmt.Sprintf("setup did not create the secret in %s. Remove it anyway?", storeList(foreign)), false)
+	if ctx.Err() != nil {
+		return
+	}
+	if !yes {
+		u.note("secret: left in %s", storeList(foreign))
+		return
+	}
+	u.removeStores(foreign)
+}
+
+// removeStores deletes the secret from each store, or plans it under
+// --dry-run. It reports false after a failure.
+func (u *uninstallRun) removeStores(stores []string) bool {
 	for _, s := range stores {
 		if u.o.dryRun {
 			if s == StoreKeychain {
@@ -293,28 +342,34 @@ func (u *uninstallRun) secretStep(ctx context.Context) {
 		if err != nil {
 			u.e.logf("gh-run-tap uninstall: removing the secret from %s: %v", storeName(s), err)
 			u.failed = true
-			return
+			return false
 		}
 		u.note("secret: removed from %s", storeName(s))
 	}
-	if !u.o.dryRun {
-		u.st.SecretStore, u.st.SecretCreated = "", false
-	}
+	return true
 }
 
 // presentStores lists the stores that hold a secret, using only queries
-// that do not read the value.
-func (u *uninstallRun) presentStores() []string {
+// that do not read the value. A query that fails is an error, not an
+// absent secret.
+func (u *uninstallRun) presentStores() ([]string, error) {
 	var out []string
 	if u.e.GOOS == "darwin" {
-		if ok, err := u.e.keychain().Exists(); err == nil && ok {
+		ok, err := u.e.keychain().Exists()
+		if err != nil {
+			return nil, fmt.Errorf("querying the Keychain: %w", err)
+		}
+		if ok {
 			out = append(out, StoreKeychain)
 		}
 	}
-	if _, err := os.Lstat(u.e.secretPath()); err == nil {
+	switch _, err := os.Lstat(u.e.secretPath()); {
+	case err == nil:
 		out = append(out, StoreFile)
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func storeList(stores []string) string {

@@ -159,12 +159,61 @@ func TestDoctorD5(t *testing.T) {
 			b, _ := os.ReadFile(h.unitPath())
 			os.WriteFile(h.unitPath(), append(b, '\n'), 0o644)
 			wantStatus(t, h.report(), "D5", StatusWarn, "differs")
-			h.sys.loaded = false
+			h.sys.loaded, h.sys.enabled = false, false
 			wantStatus(t, h.report(), "D5", StatusFail, "not loaded")
 			os.Remove(h.unitPath())
 			wantStatus(t, h.report(), "D5", StatusFail, "absent")
 		})
 	}
+}
+
+// A systemd unit in a restart loop, or stopped after a failure, is
+// enabled but not active. D5 names that and the last exit status, apart
+// from a unit that is not installed.
+func TestDoctorD5EnabledNotActive(t *testing.T) {
+	h := configured(t, "linux")
+	h.sys.loaded, h.sys.activeState, h.sys.lastExit = false, "failed", "1"
+	r := h.report()
+	wantStatus(t, r, "D5", StatusFail, "enabled but not active (restart loop?); state failed; last exit status 1")
+	if fix := check(t, r, "D5").Fix; !strings.Contains(fix, "journalctl --user -u "+UnitName) {
+		t.Errorf("D5 fix = %q", fix)
+	}
+}
+
+// setup --no-service records the skip, so D5 warns instead of failing on
+// the missing unit, and D6 says to start the daemon by hand.
+func TestDoctorNoService(t *testing.T) {
+	for _, goos := range bothOS {
+		t.Run(goos, func(t *testing.T) {
+			h := newHarness(t, goos)
+			h.setup("--non-interactive", "--no-service")
+			if !h.state().ServiceSkipped {
+				t.Fatal("state does not record --no-service")
+			}
+			r := h.report()
+			wantStatus(t, r, "D5", StatusWarn, "skipped (--no-service)")
+			wantStatus(t, r, "D6", StatusFail, "no answer")
+			if fix := check(t, r, "D6").Fix; !strings.Contains(fix, "start gh-run-tap serve yourself") {
+				t.Errorf("D6 fix = %q", fix)
+			}
+		})
+	}
+}
+
+// An unreadable setup.json is reported on D5 as a warn, never hidden and
+// never lowering a fail.
+func TestDoctorUnreadableState(t *testing.T) {
+	h := configured(t, "linux")
+	if err := os.WriteFile(h.statePath(), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := h.report()
+	wantStatus(t, r, "D5", StatusWarn, "setup.json was not read")
+	if fix := check(t, r, "D5").Fix; !strings.Contains(fix, "aside") {
+		t.Errorf("D5 fix = %q", fix)
+	}
+	h.sys.loaded, h.sys.enabled = false, false
+	wantStatus(t, h.report(), "D5", StatusFail, "setup.json was not read")
 }
 
 func TestDoctorD6D7(t *testing.T) {

@@ -134,7 +134,7 @@ func Setup(ctx context.Context, e *Env, args []string) int {
 	if code >= 0 {
 		return code
 	}
-	s := &setupRun{e: e, o: o, ask: &prompter{r: newLineReader(e.Stdin), out: e.Stderr}}
+	s := &setupRun{e: e, o: o, ask: newPrompter(ctx, e)}
 	return s.run(ctx)
 }
 
@@ -152,6 +152,13 @@ func (s *setupRun) fail(format string, a ...any) int {
 	s.e.logf("gh-run-tap setup: "+format, a...)
 	s.printSummary()
 	return ExitFailed
+}
+
+// stopped ends the run after a signal: the summary so far, then 130 or
+// 143.
+func (s *setupRun) stopped(ctx context.Context) int {
+	s.printSummary()
+	return interrupted(ctx)
 }
 
 func (s *setupRun) printSummary() {
@@ -205,8 +212,15 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
-	// S4: service.
+	// S4: service. --no-service is recorded, so doctor reports the
+	// missing unit as skipped rather than failed.
 	if s.o.noService {
+		if s.st.Service == nil && !s.st.ServiceSkipped {
+			s.st.ServiceSkipped = true
+			if err := s.saveState(); err != nil {
+				return s.fail("%v", err)
+			}
+		}
 		s.note("service: skipped (--no-service); start gh-run-tap serve yourself")
 	} else if code := s.serviceStep(ctx); code != ExitOK {
 		return code
@@ -236,8 +250,10 @@ func (s *setupRun) run(ctx context.Context) int {
 
 // resolveBinary picks the path a unit runs (section 4.4): the PATH entry
 // when it is the same file as the running executable, else the
-// executable's own path. A binary under the temporary directory is
-// refused, since go run and test builds live there and vanish.
+// executable's own path. A binary under a temporary directory is
+// refused, since go run and test builds live there and vanish. Both the
+// path and the directory are compared as given and with symlinks
+// resolved, so /tmp matches /private/tmp on macOS.
 func resolveBinary(e *Env) (string, error) {
 	exe, err := e.Executable()
 	if err != nil {
@@ -252,10 +268,16 @@ func resolveBinary(e *Env) (string, error) {
 	if !filepath.IsAbs(bin) {
 		return "", fmt.Errorf("the binary path %s is not absolute", bin)
 	}
-	tmp := realPath(e.TempDir)
-	for _, p := range []string{bin, realPath(bin)} {
-		if tmp != "" && within(p, tmp) {
-			return "", fmt.Errorf("refusing to install %s as a service: it is under the temporary directory %s. Install gh-run-tap (brew install bmcreations/tap/gh-run-tap or go install) and run setup from that binary", bin, e.TempDir)
+	for _, dir := range e.TempDirs {
+		if dir == "" {
+			continue
+		}
+		for _, p := range []string{bin, realPath(bin)} {
+			for _, d := range []string{filepath.Clean(dir), realPath(dir)} {
+				if within(p, d) {
+					return "", fmt.Errorf("refusing to install %s as a service: it is under the temporary directory %s. Install gh-run-tap (brew install bmcreations/tap/gh-run-tap or go install) and run setup from that binary", bin, dir)
+				}
+			}
 		}
 	}
 	return bin, nil
@@ -385,9 +407,15 @@ func (s *setupRun) secretStep(ctx context.Context) int {
 	}
 
 	store := s.defaultStore()
-	if s.interactive() && !s.ask.ask(fmt.Sprintf("Generate a webhook secret and store it in %s?", storeName(store)), true) {
-		s.note("secret: skipped; the daemon cannot start without one")
-		return ExitOK
+	if s.interactive() {
+		yes := s.ask.ask(fmt.Sprintf("Generate a webhook secret and store it in %s?", storeName(store)), true)
+		if ctx.Err() != nil {
+			return s.stopped(ctx)
+		}
+		if !yes {
+			s.note("secret: skipped; the daemon cannot start without one")
+			return ExitOK
+		}
 	}
 	return s.createSecret(store)
 }
@@ -403,7 +431,7 @@ func (s *setupRun) createSecret(store string) int {
 	if store == StoreKeychain {
 		err = s.e.keychain().Write(value)
 	} else {
-		err = s.e.secretFile().Write(value)
+		err = writeSecretFile(s.e.secretFile(), value)
 	}
 	if err != nil {
 		if !errors.Is(err, secret.ErrExists) {
@@ -430,6 +458,10 @@ func (s *setupRun) createSecret(store string) int {
 	return ExitOK
 }
 
+// writeSecretFile is secret.File.Write. Tests replace it to fail after a
+// partial write.
+var writeSecretFile = func(f secret.File, value string) error { return f.Write(value) }
+
 // removeSecret undoes this run's write to store.
 func (s *setupRun) removeSecret(store string) {
 	if store == StoreKeychain {
@@ -450,11 +482,22 @@ func (s *setupRun) removeSecret(store string) {
 // so hooks keep working. The Keychain item is deleted when setup created
 // it, and otherwise only on a typed confirmation.
 func (s *setupRun) moveToFile(ctx context.Context, value string) int {
-	if s.interactive() && !s.ask.ask("Copy the Keychain secret to ~/.gh-run-tap/secret and restart the daemon?", true) {
-		s.note("secret: left in the Keychain")
-		return ExitOK
+	if s.interactive() {
+		yes := s.ask.ask("Copy the Keychain secret to ~/.gh-run-tap/secret and restart the daemon?", true)
+		if ctx.Err() != nil {
+			return s.stopped(ctx)
+		}
+		if !yes {
+			s.note("secret: left in the Keychain")
+			return ExitOK
+		}
 	}
-	if err := s.e.secretFile().Write(value); err != nil {
+	if err := writeSecretFile(s.e.secretFile(), value); err != nil {
+		// The file did not exist before this run (S2 checked), so
+		// anything there now is a partial write of this run.
+		if !errors.Is(err, secret.ErrExists) {
+			s.removeSecret(StoreFile)
+		}
 		return s.fail("copying the secret to %s: %v", s.e.secretPath(), err)
 	}
 	if got, err := s.e.secretFile().Lookup(); err != nil || got != value {
@@ -472,6 +515,10 @@ func (s *setupRun) moveToFile(ctx context.Context, value string) int {
 	if !created {
 		if s.interactive() {
 			del = s.ask.ask("setup did not create the Keychain item. Delete it? It holds the same value as the file.", false)
+			if ctx.Err() != nil {
+				s.note("secret: the Keychain item is left; doctor warns about two sources")
+				return s.stopped(ctx)
+			}
 		}
 		if !del {
 			s.note("secret: the Keychain item is left; doctor warns about two sources")
@@ -578,7 +625,7 @@ func (s *setupRun) serviceStep(ctx context.Context) int {
 			return ExitOK
 		}
 		if s.o.dryRun {
-			s.plan("service: %s is loaded but the socket does not answer; setup would wait %v for it", Label, time.Duration(ReadyProbes)*ReadyPoll)
+			s.plan("service: %s is loaded but the socket does not answer; setup would wait %v for it", Label, ReadyTimeout)
 			return ExitOK
 		}
 		// Loaded but silent: it may be starting or in its restart loop.
@@ -603,25 +650,41 @@ func (s *setupRun) serviceStep(ctx context.Context) int {
 	if s.o.dryRun {
 		return s.servicePlan(want, hadOld, same, loaded)
 	}
+	// confirm asks q at a terminal; elsewhere the step runs. A signal
+	// during the prompt ends the run before anything changes.
+	confirm := func(q string, def bool) (bool, int) {
+		if !s.interactive() {
+			return true, ExitOK
+		}
+		yes := s.ask.ask(q, def)
+		if ctx.Err() != nil {
+			return false, s.stopped(ctx)
+		}
+		return yes, ExitOK
+	}
 	switch {
 	case replace:
 		q := fmt.Sprintf("%s differs from what setup renders. Replace it and restart the daemon?", m.path)
-		if s.interactive() && !s.ask.ask(q, false) {
+		if yes, code := confirm(q, false); code != ExitOK {
+			return code
+		} else if !yes {
 			s.note("service: left as is; doctor reports the drift")
 			return ExitOK
 		}
 		s.e.logf("replacing %s: it differs from the rendered unit", m.path)
+	case loaded && s.restart:
+		// S2 already asked to copy the secret and restart the daemon.
 	case loaded:
-		q := fmt.Sprintf("Write %s and restart the running daemon?", m.path)
-		if s.restart {
-			q = "Restart the daemon so it reads the secret file?"
-		}
-		if s.interactive() && !s.ask.ask(q, false) {
+		if yes, code := confirm(fmt.Sprintf("Write %s and restart the running daemon?", m.path), false); code != ExitOK {
+			return code
+		} else if !yes {
 			s.note("service: not restarted")
 			return ExitOK
 		}
 	default:
-		if s.interactive() && !s.ask.ask(fmt.Sprintf("Install the background service at %s?", m.path), true) {
+		if yes, code := confirm(fmt.Sprintf("Install the background service at %s?", m.path), true); code != ExitOK {
+			return code
+		} else if !yes {
 			s.note("service: skipped; start gh-run-tap serve yourself")
 			return ExitOK
 		}
@@ -631,6 +694,7 @@ func (s *setupRun) serviceStep(ctx context.Context) int {
 
 func (s *setupRun) recordService(u UnitSpec) {
 	s.st.Service = &ServiceState{Kind: s.mgr.kind, UnitPath: s.mgr.path, Binary: u.Binary, Port: u.Port, Socket: u.Socket}
+	s.st.ServiceSkipped = false
 }
 
 // install stops a loaded unit, writes the new one, starts it and waits for
@@ -641,12 +705,19 @@ func (s *setupRun) install(ctx context.Context, u UnitSpec, want, old []byte, ha
 	m := s.mgr
 	if loaded {
 		if err := m.stop(ctx); err != nil {
+			// Nothing is written yet; only the stop may have taken
+			// effect. Start the previous unit again unless it still runs.
+			if on, lerr := m.loaded(ctx); lerr == nil && !on {
+				if serr := m.start(ctx); serr != nil {
+					s.e.logf("starting the previous unit again: %v", serr)
+				}
+			}
 			return s.fail("stopping the running daemon: %v", err)
 		}
 	}
 	rollback := func(cause error) int {
 		s.e.logf("gh-run-tap setup: %v; rolling back the service step", cause)
-		if err := m.runAll(ctx, m.stopCmds()); err != nil {
+		if err := m.unload(ctx); err != nil {
 			s.e.logf("unloading the new unit: %v", err)
 		}
 		if !same {
@@ -703,18 +774,28 @@ func (s *setupRun) install(ctx context.Context, u UnitSpec, want, old []byte, ha
 }
 
 // waitReady polls the socket status every ReadyPoll, at most ReadyProbes
-// times. A zero since accepts any daemon; otherwise the daemon must have
+// times and ReadyTimeout in all: each probe's timeout is cut to the time
+// left. A zero since accepts any daemon; otherwise the daemon must have
 // started after since, so a daemon started by hand is not mistaken for
 // the new one.
 func (s *setupRun) waitReady(ctx context.Context, since time.Time) error {
 	var last error = errors.New("no answer")
+	deadline := s.e.Now().Add(ReadyTimeout)
 	for i := 0; i < ReadyProbes; i++ {
 		if i > 0 {
-			if err := s.e.Sleep(ctx, ReadyPoll); err != nil {
+			left := deadline.Sub(s.e.Now())
+			if left <= 0 {
+				break
+			}
+			if err := s.e.Sleep(ctx, min(ReadyPoll, left)); err != nil {
 				return err
 			}
 		}
-		pctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+		left := deadline.Sub(s.e.Now())
+		if left <= 0 {
+			break
+		}
+		pctx, cancel := context.WithTimeout(ctx, min(ProbeTimeout, left))
 		st, err := s.e.Probe(pctx, s.socket())
 		cancel()
 		if ctx.Err() != nil {
@@ -729,7 +810,7 @@ func (s *setupRun) waitReady(ctx context.Context, since time.Time) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("the daemon did not answer on %s within %v: %v", s.socket(), time.Duration(ReadyProbes)*ReadyPoll, last)
+	return fmt.Errorf("the daemon did not answer on %s within %v: %v", s.socket(), ReadyTimeout, last)
 }
 
 func (s *setupRun) printLogTail() {
@@ -794,7 +875,7 @@ func (s *setupRun) servicePlan(want []byte, hadOld, same, loaded bool) int {
 	for _, c := range m.startCmds() {
 		s.plan("service: would run %s", describe(c))
 	}
-	s.plan("service: would wait up to %v for %s to answer", time.Duration(ReadyProbes)*ReadyPoll, s.socket())
+	s.plan("service: would wait up to %v for %s to answer", ReadyTimeout, s.socket())
 	s.plan("  write %s mode 0600", s.e.statePath())
 	return ExitOK
 }

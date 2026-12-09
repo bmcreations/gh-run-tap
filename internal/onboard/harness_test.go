@@ -59,6 +59,9 @@ type fakeSys struct {
 
 	kcPresent bool
 	kcValue   string
+	// kcLocked makes the existence query fail as a locked Keychain or a
+	// timed-out security run does.
+	kcLocked bool
 
 	loaded    bool
 	startedAt time.Time
@@ -69,6 +72,15 @@ type fakeSys struct {
 	noUserManager bool
 	// failBootstrap makes the next bootstrap or enable fail.
 	failBootstrap bool
+	// failStop makes the next bootout or disable fail, after the unit
+	// has stopped, as a stop that times out does.
+	failStop bool
+	// enabled is systemd's unit file state, apart from loaded (active):
+	// a unit in a restart loop is enabled but not active.
+	enabled bool
+	// activeState and lastExit override systemctl show's ActiveState
+	// and ExecMainStatus while the unit is not active.
+	activeState, lastExit string
 	// onRun runs after each call, outside the lock.
 	onRun func(c sysexec.Cmd)
 }
@@ -91,6 +103,9 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 	case secret.SecurityPath:
 		switch {
 		case len(a) > 0 && a[0] == "find-generic-password":
+			if f.kcLocked {
+				return sysexec.Result{ExitCode: 36, Stderr: []byte("User interaction is not allowed.")}
+			}
 			if !f.kcPresent {
 				return sysexec.Result{ExitCode: 44}
 			}
@@ -137,6 +152,10 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 				return sysexec.Result{ExitCode: 3}
 			}
 			f.loaded = false
+			if f.failStop {
+				f.failStop = false
+				return sysexec.Result{ExitCode: 5, Stderr: []byte("Boot-out failed: 5: Input/output error")}
+			}
 			return sysexec.Result{}
 		}
 	case "/usr/bin/systemctl":
@@ -157,17 +176,32 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 				f.failBootstrap = false
 				return sysexec.Result{ExitCode: 1, Stderr: []byte("Job failed")}
 			}
-			f.loaded, f.startedAt = true, f.h.now
+			f.loaded, f.enabled, f.startedAt = true, true, f.h.now
 			return sysexec.Result{}
 		case "--user disable --now " + UnitName:
-			f.loaded = false
+			if !f.loaded && !f.enabled {
+				return sysexec.Result{ExitCode: 5, Stderr: []byte("Failed to disable unit: Unit " + UnitName + " not loaded.")}
+			}
+			f.loaded, f.enabled = false, false
+			if f.failStop {
+				f.failStop = false
+				return sysexec.Result{ExitCode: 1, Stderr: []byte("Job for " + UnitName + " canceled.")}
+			}
 			return sysexec.Result{}
-		case "--user show " + UnitName + " --property=LoadState,ActiveState,ExecMainStatus":
-			state := "inactive"
+		case "--user show " + UnitName + " --property=LoadState,ActiveState,UnitFileState,ExecMainStatus":
+			state, exit, file := "inactive", "0", "disabled"
 			if f.loaded {
 				state = "active"
+			} else if f.activeState != "" {
+				state = f.activeState
 			}
-			return sysexec.Result{Stdout: []byte("LoadState=loaded\nActiveState=" + state + "\nExecMainStatus=0\n")}
+			if !f.loaded && f.lastExit != "" {
+				exit = f.lastExit
+			}
+			if f.enabled || f.loaded {
+				file = "enabled"
+			}
+			return sysexec.Result{Stdout: []byte("LoadState=loaded\nActiveState=" + state + "\nUnitFileState=" + file + "\nExecMainStatus=" + exit + "\n")}
 		}
 	}
 	f.t.Errorf("unexpected command: %s %q", c.Path, a)
@@ -249,11 +283,11 @@ func newHarness(t *testing.T, goos string) *harness {
 	}
 	h.sys = &fakeSys{t: t, h: h}
 	h.env = &Env{
-		Home:    h.home,
-		UID:     os.Getuid(),
-		GOOS:    goos,
-		TempDir: h.tmp,
-		Now:     func() time.Time { return h.now },
+		Home:     h.home,
+		UID:      os.Getuid(),
+		GOOS:     goos,
+		TempDirs: []string{h.tmp},
+		Now:      func() time.Time { return h.now },
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			h.now = h.now.Add(d)
 			return ctx.Err()

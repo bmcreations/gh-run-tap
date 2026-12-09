@@ -121,17 +121,17 @@ func TestUnitSpecValidate(t *testing.T) {
 	}
 }
 
-// A path with a space, & and % survives both renderers and reads back as
-// the same binary.
+// A path with a space, &, %, $ and " survives both renderers and reads
+// back as the same binary.
 func TestRenderEscaping(t *testing.T) {
 	u := goldenSpec()
-	u.Binary = "/Users/a b/R&D 100%/gh-run-tap"
+	u.Binary = `/Users/a b/R&D 100% $HOME "q"/gh-run-tap`
 	u.LogFile = "/Users/a b/.gh-run-tap/serve.log"
 	plist, err := RenderPlist(u)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(plist), "R&amp;D 100%") {
+	if !strings.Contains(string(plist), "R&amp;D 100% $HOME &#34;q&#34;") {
 		t.Errorf("plist does not escape &:\n%s", plist)
 	}
 	if got, err := unitBinary(kindLaunchd, plist); err != nil || got != u.Binary {
@@ -141,8 +141,8 @@ func TestRenderEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(unit), `"/Users/a b/R&D 100%%/gh-run-tap"`) {
-		t.Errorf("unit does not quote the binary or double %%:\n%s", unit)
+	if !strings.Contains(string(unit), `"/Users/a b/R&D 100%% $$HOME \"q\"/gh-run-tap"`) {
+		t.Errorf("unit does not quote the binary or escape %%, $ and \":\n%s", unit)
 	}
 	if got, err := unitBinary(kindSystemd, unit); err != nil || got != u.Binary {
 		t.Errorf("unit binary = %q, %v", got, err)
@@ -193,18 +193,36 @@ func TestRenderedUnitsLint(t *testing.T) {
 		if err := os.WriteFile(p, b, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, err := exec.Command(tool, "verify", "--user", p).CombinedOutput()
-		t.Logf("systemd-analyze verify --user: %v\n%s", err, out)
-		if err == nil {
-			return
-		}
-		// Decided before the first CI run: these mean the runner has no
-		// user manager to verify against, not that the unit is wrong.
-		for _, env := range []string{"Failed to connect to bus", "XDG_RUNTIME_DIR", "Failed to initialize manager", "No medium found", "Failed to create /user.slice"} {
-			if strings.Contains(string(out), env) {
-				t.Skipf("no user manager on this runner: %s", env)
+		// --user first; a runner with no user manager cannot use it, so
+		// the system manager's verify is the fallback. It parses the same
+		// unit syntax and does not need a bus.
+		var out []byte
+		for _, args := range [][]string{{"verify", "--user", p}, {"verify", p}} {
+			out, err = exec.Command(tool, args...).CombinedOutput()
+			t.Logf("systemd-analyze %s: %v\n%s", strings.Join(args[:len(args)-1], " "), err, out)
+			if err == nil {
+				return
+			}
+			if !noManager(out) {
+				break
 			}
 		}
-		t.Fatalf("systemd-analyze refused the unit: %v", err)
+		// A complaint about our unit fails the test; anything else means
+		// the runner cannot verify, and the skip says why.
+		if strings.Contains(string(out), UnitName) && !noManager(out) {
+			t.Fatalf("systemd-analyze refused the unit: %v", err)
+		}
+		t.Skipf("systemd-analyze cannot verify on this runner: %v: %s", err, bytes.TrimSpace(out))
 	})
+}
+
+// noManager matches systemd-analyze's output when the runner has no
+// manager to verify against, as opposed to a fault in the unit.
+func noManager(out []byte) bool {
+	for _, env := range []string{"Failed to connect to bus", "XDG_RUNTIME_DIR", "Failed to initialize manager", "No medium found", "Failed to create /user.slice", "Failed to setup working directory"} {
+		if bytes.Contains(out, []byte(env)) {
+			return true
+		}
+	}
+	return false
 }

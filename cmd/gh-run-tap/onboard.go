@@ -33,7 +33,7 @@ func onboardCmd(f func(context.Context, *onboard.Env, []string) int) subcommand 
 			Home:       home,
 			UID:        os.Getuid(),
 			GOOS:       runtime.GOOS,
-			TempDir:    os.TempDir(),
+			TempDirs:   onboard.DefaultTempDirs(),
 			Now:        time.Now,
 			Sleep:      onboard.SleepCtx,
 			Rand:       rand.Reader,

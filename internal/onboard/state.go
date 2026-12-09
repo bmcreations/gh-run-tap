@@ -40,12 +40,15 @@ type State struct {
 	SecretStore   string `json:"secret_store"`
 	SecretCreated bool   `json:"secret_created"`
 	// Service is nil when setup installed none.
-	Service    *ServiceState `json:"service"`
-	PublicURL  string        `json:"public_url"`
-	AllowHosts []string      `json:"allow_hosts"`
-	Tunnel     TunnelState   `json:"tunnel"`
-	Hooks      []HookState   `json:"hooks"`
-	Skills     []SkillState  `json:"skills"`
+	Service *ServiceState `json:"service"`
+	// ServiceSkipped records setup --no-service, so doctor's D5 warns
+	// instead of failing on the missing unit.
+	ServiceSkipped bool         `json:"service_skipped,omitempty"`
+	PublicURL      string       `json:"public_url"`
+	AllowHosts     []string     `json:"allow_hosts"`
+	Tunnel         TunnelState  `json:"tunnel"`
+	Hooks          []HookState  `json:"hooks"`
+	Skills         []SkillState `json:"skills"`
 }
 
 // ServiceState records the unit setup wrote. Port and Socket are what the
