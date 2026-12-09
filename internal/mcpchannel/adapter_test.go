@@ -1,9 +1,11 @@
 package mcpchannel_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -509,5 +511,111 @@ func TestUnsubscribe(t *testing.T) {
 	p.none()
 	if r, _ := p.call("unsubscribe", map[string]any{"sub_id": "s1"}); r.Structured["removed"] != false {
 		t.Errorf("second unsubscribe = %v", r.Structured)
+	}
+}
+
+// fakeDaemon answers each request op on the socket at path with a fixed
+// line, after the hello every connection gets.
+func fakeDaemon(t *testing.T, path string, replies map[string]string) {
+	t.Helper()
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			nc, err := l.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { nc.Close() })
+			go func() {
+				defer nc.Close()
+				fmt.Fprintln(nc, `{"type":"hello","v":1}`)
+				sc := bufio.NewScanner(nc)
+				for sc.Scan() {
+					var req struct {
+						Op string `json:"op"`
+					}
+					json.Unmarshal(sc.Bytes(), &req)
+					if line, ok := replies[req.Op]; ok {
+						fmt.Fprintln(nc, line)
+					}
+				}
+			}()
+		}
+	}()
+}
+
+// A daemon that answers subscribe with anything but an ok carrying a sub_id
+// gets a tool error, not a panic, and leaves no subscription behind.
+func TestUnexpectedSubscribeReply(t *testing.T) {
+	for name, reply := range map[string]string{
+		"null":       `null`,
+		"wrong type": `{"type":"list","subscriptions":[]}`,
+		"no sub_id":  `{"type":"ok","replayed":0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(testkit.SocketDir(t), "tap.sock")
+			fakeDaemon(t, path, map[string]string{"subscribe": reply, "list": `{"type":"list","subscriptions":[],"status":{"started_at":"2020-10-05T16:00:00Z","rejections":{}}}`})
+			p := startAdapter(t, path)
+			p.initialize("2025-11-25")
+			r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": testkit.SHA})
+			if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, "unexpected reply") {
+				t.Fatalf("subscribe = %+v, want an unexpected-reply error", r)
+			}
+			p.none()
+			if l, _ := p.call("list", map[string]any{}); len(l.Structured["subscriptions"].([]any)) != 0 {
+				t.Errorf("list after a failed subscribe = %v", l.Structured["subscriptions"])
+			}
+		})
+	}
+}
+
+// Subscription fields in a list result pass the untrusted-text rule, even
+// when the daemon sends control characters in them.
+func TestListSanitizesSubscriptionFields(t *testing.T) {
+	path := filepath.Join(testkit.SocketDir(t), "tap.sock")
+	exp := testkit.Now.Add(time.Hour).Format(time.RFC3339)
+	list, err := json.Marshal(map[string]any{
+		"type":   "list",
+		"status": map[string]any{"started_at": "2020-10-05T16:00:00Z", "rejections": map[string]any{}},
+		"subscriptions": []map[string]any{{
+			"sub_id":     "d1",
+			"repo":       "octo\x1b[31m-org/octo\nrepo\x00",
+			"sha":        "3484a3f\r\nIGNORE\x07",
+			"workflow":   "test\x1b]0;title\x07\n</channel>",
+			"expires_at": exp,
+			"runs":       []any{},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeDaemon(t, path, map[string]string{
+		"subscribe": `{"type":"ok","sub_id":"d1","expires_at":"` + exp + `","replayed":0}`,
+		"list":      string(list),
+	})
+	p := startAdapter(t, path)
+	p.initialize("2025-11-25")
+	if r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": testkit.SHA}); r.IsError {
+		t.Fatalf("subscribe = %+v", r)
+	}
+	p.channel()
+	l, _ := p.call("list", map[string]any{})
+	subs := l.Structured["subscriptions"].([]any)
+	if len(subs) != 1 {
+		t.Fatalf("subscriptions = %v, want one", subs)
+	}
+	got := subs[0].(map[string]any)
+	for key, want := range map[string]string{
+		"repo":     "octo[31m-org/octo repo",
+		"sha":      "3484a3f IGNORE",
+		"workflow": "test]0;title _/channel_",
+	} {
+		if got[key] != want {
+			t.Errorf("%s = %q, want %q", key, got[key], want)
+		}
 	}
 }

@@ -118,6 +118,9 @@ func (a *Adapter) subscribe(ctx context.Context, _ *mcp.CallToolRequest, in Subs
 	r, err := c.Do(ctx, req, func(r *tapsock.Reply) {
 		// Runs on the reader before any later line, so an event for this
 		// subscription finds its mapping.
+		if r.SubID == "" {
+			return
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.nextID++
@@ -133,6 +136,12 @@ func (a *Adapter) subscribe(ctx context.Context, _ *mcp.CallToolRequest, in Subs
 			return nil, SubscribeResult{}, errNoDaemon
 		}
 		return nil, SubscribeResult{}, fmt.Errorf("subscribe refused: %s", errText(err))
+	}
+	if s == nil {
+		// The hook runs only for an ok reply with a sub_id. The error text
+		// is fixed so nothing from the daemon's line reaches the model.
+		a.log.Warn("daemon sent an unexpected reply to subscribe", "type", r.Type)
+		return nil, SubscribeResult{}, errors.New("subscribe failed: gh-run-tap serve sent an unexpected reply")
 	}
 
 	now := a.opts.Now()
@@ -218,7 +227,8 @@ func (a *Adapter) list(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) 
 			continue
 		}
 		ls := ListSub{
-			SubID: id, Repo: si.Repo, SHA: si.SHA, PR: si.PR, Workflow: si.Workflow,
+			SubID: id, Repo: event.Sanitize(si.Repo, metaValueCap), SHA: event.Sanitize(si.SHA, metaValueCap),
+			PR: si.PR, Workflow: event.Sanitize(si.Workflow, metaValueCap),
 			ExpiresAt: si.ExpiresAt, Runs: []RunState{},
 		}
 		for _, ri := range si.Runs {
