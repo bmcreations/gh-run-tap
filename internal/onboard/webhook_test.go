@@ -573,6 +573,26 @@ func TestUninstallHooks(t *testing.T) {
 		if want := `would: hooks: run ["` + ghBin + `", "api", "--hostname", "github.com", "--method", "DELETE", "--include", "` + hookPath(target{scope: scopeRepo, name: "o/r"}, id) + `"]`; !strings.Contains(h.stdout.String(), want) {
 			t.Errorf("plan lacks %q:\n%s", want, h.stdout)
 		}
+		// The real run removes the state file, so the plan says so.
+		if want := "would: state: remove " + h.statePath(); !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("plan lacks %q:\n%s", want, h.stdout)
+		}
+		if code := h.uninstall("--non-interactive", "--hooks", "--secret"); code != ExitOK {
+			t.Fatalf("real run: exit %d\n%s", code, h.output())
+		}
+		if exists(h.statePath()) {
+			t.Error("real run kept the state file")
+		}
+	})
+
+	t.Run("dry run without --hooks keeps the state file", func(t *testing.T) {
+		h, _ := prepare(t)
+		if code := h.uninstall("--dry-run", "--secret"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.output())
+		}
+		if want := "would: state: keep " + h.statePath(); !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("plan lacks %q:\n%s", want, h.stdout)
+		}
 	})
 
 	t.Run("Ctrl-C at the confirm", func(t *testing.T) {

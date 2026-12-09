@@ -133,9 +133,9 @@ func (u *uninstallRun) hooks(ctx context.Context) {
 		}
 		u.note("hooks: left %s hook %d: setup adopted it and did not create it", target{scope: h.Scope, name: h.Target}, h.ID)
 	}
-	if !u.o.dryRun {
-		u.st.Hooks = created
-	}
+	// A dry run updates u.st as the real run would, without writing it, so
+	// its state-file line matches what the real run does.
+	u.st.Hooks = created
 	if len(created) == 0 {
 		return
 	}
@@ -183,9 +183,7 @@ func (u *uninstallRun) hooks(ctx context.Context) {
 			u.note("hooks: deleted %s hook %d", t, h.ID)
 		}
 	}
-	if !u.o.dryRun {
-		u.st.Hooks = kept
-	}
+	u.st.Hooks = kept
 }
 
 // service unloads the unit and removes the unit file. On systemd a
@@ -280,7 +278,6 @@ func (u *uninstallRun) skills(ctx context.Context) {
 			kept = append(kept, s)
 		case u.o.dryRun:
 			u.note("skill: remove %s", s.Path)
-			kept = append(kept, s)
 		default:
 			if err := os.Remove(s.Path); err != nil {
 				u.note("skill: removing %s failed: %v", s.Path, err)
@@ -359,10 +356,9 @@ func (u *uninstallRun) secretStep(ctx context.Context) {
 	if !u.removeStores(own) {
 		return
 	}
-	if !u.o.dryRun {
-		// What setup created is gone, or was gone already.
-		u.st.SecretStore, u.st.SecretCreated = "", false
-	}
+	// What setup created is gone, or was gone already (or would be, in a
+	// dry run).
+	u.st.SecretStore, u.st.SecretCreated = "", false
 	if len(foreign) == 0 {
 		return
 	}
