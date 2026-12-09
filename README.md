@@ -28,7 +28,7 @@ go install github.com/bmcreations/gh-run-tap/cmd/gh-run-tap@latest
 Then connect an agent. The MCP routes below run `gh-run-tap mcp` from the binary you just installed; none of them downloads one.
 
 - Claude Code: `/plugin marketplace add bmcreations/gh-run-tap`, then `/plugin install gh-run-tap@gh-run-tap`. The plugin carries the MCP server and the `gh-run-tap` skill, which tells the agent when to wait on a run and how to read the result.
-- Other agents that load skills: `npx skills add bmcreations/gh-run-tap` installs the skill only.
+- Other agents that load skills: `npx skills add bmcreations/gh-run-tap` should find the skill through `.claude-plugin/marketplace.json` and install it, without the MCP server. Nobody has run it against this repository yet; `gh-run-tap setup` below installs the same skill.
 - Cursor: open `cursor://anysphere.cursor-deeplink/mcp/install?name=gh-run-tap&config=eyJjb21tYW5kIjoiZ2gtcnVuLXRhcCIsImFyZ3MiOlsibWNwIl19` to add the MCP server.
 - Any other MCP client: add a stdio server that runs `gh-run-tap mcp`. `server.json` describes it for the MCP Registry as `io.github.bmcreations/gh-run-tap`; it has not been published there yet.
 
@@ -36,7 +36,7 @@ Then connect an agent. The MCP routes below run `gh-run-tap mcp` from the binary
 { "mcpServers": { "gh-run-tap": { "command": "gh-run-tap", "args": ["mcp"] } } }
 ```
 
-Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. `gh-run-tap doctor` checks each piece. `gh-run-tap uninstall` removes the webhooks and the service, and the skill and secret too when you pass `--skill` and `--secret` or answer yes.
+Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. `gh-run-tap doctor` checks each piece. `gh-run-tap uninstall` removes the service. The webhooks setup created, the skill and the secret go too only when you pass `--hooks`, `--skill` or `--secret`, or type yes when it asks about each.
 
 ## Build and test
 
