@@ -1,0 +1,11 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.bmcreations/gh-run-tap",
+  "description": "Waits on GitHub Actions runs through a local gh-run-tap daemon fed by repository webhooks.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/bmcreations/gh-run-tap",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/bmcreations/gh-run-tap"
+}

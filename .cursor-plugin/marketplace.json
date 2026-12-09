@@ -1,0 +1,16 @@
+{
+  "name": "gh-run-tap",
+  "owner": {
+    "name": "Brandon McAnsh"
+  },
+  "metadata": {
+    "description": "GitHub Actions run state from a local gh-run-tap daemon, as MCP tools and an agent skill."
+  },
+  "plugins": [
+    {
+      "name": "gh-run-tap",
+      "source": "plugins/gh-run-tap",
+      "description": "MCP server that waits on GitHub Actions runs through a local gh-run-tap daemon, and the gh-run-tap skill: when to wait on a run, how to read the result, and the gh fallback."
+    }
+  ]
+}

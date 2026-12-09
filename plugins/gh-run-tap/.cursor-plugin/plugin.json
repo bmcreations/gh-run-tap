@@ -1,0 +1,17 @@
+{
+  "name": "gh-run-tap",
+  "description": "MCP server that waits on GitHub Actions runs through a local gh-run-tap daemon, and the gh-run-tap skill: when to wait on a run, how to read the result, and the gh fallback.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Brandon McAnsh"
+  },
+  "homepage": "https://github.com/bmcreations/gh-run-tap",
+  "repository": "https://github.com/bmcreations/gh-run-tap",
+  "license": "MIT",
+  "keywords": ["github-actions", "ci", "webhooks", "mcp"],
+  "mcpServers": {
+    "gh-run-tap": {
+      "command": "${CURSOR_PLUGIN_ROOT}/scripts/gh-run-tap-mcp"
+    }
+  }
+}

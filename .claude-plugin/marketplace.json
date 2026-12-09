@@ -4,12 +4,12 @@
     "name": "Brandon McAnsh",
     "url": "https://github.com/bmcreations"
   },
-  "description": "GitHub Actions run state pushed into Claude Code sessions as channel messages.",
+  "description": "GitHub Actions run state pushed into Claude Code sessions as channel messages, with a skill that tells the agent when to wait on CI.",
   "plugins": [
     {
       "name": "gh-run-tap",
       "source": "./plugins/gh-run-tap",
-      "description": "MCP channel server that relays workflow_run events from a local gh-run-tap daemon."
+      "description": "MCP channel server that relays workflow_run events from a local gh-run-tap daemon, and the gh-run-tap skill: when to wait on a run, how to read the result, and the gh fallback."
     }
   ]
 }
