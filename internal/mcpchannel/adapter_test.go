@@ -420,25 +420,31 @@ func TestReconnect(t *testing.T) {
 }
 
 // A daemon restart that keeps its cache (same hub) re-sends the
-// subscription with its original expiry. A state the session saw in the
-// subscribe result is not pushed again; a state that arrived during the
-// outage is pushed with replay="true".
+// subscription with its original expiry, not a fresh default TTL. Run A's
+// state, seen in the subscribe result, is not pushed again. Run B, also
+// seen there, moved on during the outage, so its newer state is pushed with
+// replay="true".
 func TestReconnectReplaysOnlyNewer(t *testing.T) {
 	path := filepath.Join(testkit.SocketDir(t), "tap.sock")
 	s1, h := startDaemon(t, path)
-	h.Ingest(fixtureEvent(t, testkit.Fixture(t, "requested.payload.json"), "g1"))
+	h.Ingest(fixtureEvent(t, testkit.Fixture(t, "requested.payload.json"), "a1"))
+	runB := func(name, guid string) *event.Event {
+		e := fixtureEvent(t, testkit.Fixture(t, name), guid)
+		e.RunID++
+		return e
+	}
+	h.Ingest(runB("requested.payload.json", "b1"))
 	p := startAdapter(t, path)
 	p.initialize("2025-11-25")
-	r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": testkit.SHA})
-	if n := len(r.Structured["replayed"].([]any)); n != 1 {
-		t.Fatalf("replayed %d states, want 1", n)
+	r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": testkit.SHA, "ttl_minutes": 30})
+	if n := len(r.Structured["replayed"].([]any)); n != 2 {
+		t.Fatalf("replayed %d states, want 2", n)
 	}
 	expires := r.Structured["expires_at"]
 	p.channel() // canary
 
 	s1.Close()
-	other := fixtureEvent(t, testkit.Fixture(t, "completed.payload.json"), "g2")
-	other.RunID++
+	other := runB("completed.payload.json", "b2")
 	h.Ingest(other)
 	s2, err := tapsock.Listen(path, h, testkit.Logger())
 	if err != nil {
@@ -451,7 +457,7 @@ func TestReconnectReplaysOnlyNewer(t *testing.T) {
 		t.Fatalf("want gap, got %+v", gap)
 	}
 	c := p.channel()
-	if c.Meta["run_id"] != strconv.FormatInt(other.RunID, 10) || c.Meta["replay"] != "true" || c.Meta["sub_id"] != "s1" {
+	if c.Meta["run_id"] != strconv.FormatInt(other.RunID, 10) || c.Meta["action"] != "completed" || c.Meta["replay"] != "true" || c.Meta["sub_id"] != "s1" {
 		t.Fatalf("after reconnect = %+v", c)
 	}
 	p.none()
