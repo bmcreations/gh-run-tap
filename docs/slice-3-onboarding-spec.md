@@ -136,7 +136,7 @@ Confirmation means a typed `y` at a terminal, or a flag that names the step. A s
 
 - Without `--non-interactive`, a stdin that is not a terminal is a usage error (exit 2). An agent cannot answer the prompts through a pipe.
 - An unreadable answer is asked again, three attempts in all, then counts as No.
-- `--dry-run` writes no file, generates no secret and runs no command that changes anything. It prints each file it would write (path, mode, and the content of unit files) and each command as an argv list, with any secret in a stdin body shown as `<redacted>`. It does run read-only probes: file stats, the socket `status`, the Keychain existence query without `-w`, `launchctl print` or `systemctl --user is-active`, and the hook list `GET` for each named target.
+- `--dry-run` writes no file, generates no secret and runs no command that changes anything. It prints each file it would write (path, mode, and the content of unit files) and each command as an argv list, with any secret in a stdin body shown as `<redacted>`. It does run read-only probes: file stats, the socket `status`, the Keychain existence query without `-w`, `launchctl print` or `systemctl --user is-active`, the hook list `GET` for each named target, and, with `--start-tunnel tailscale`, `tailscale status --json` and `tailscale serve status --json`.
 
 ### 4.2 Steps, order and failure
 
@@ -148,7 +148,7 @@ Each step checks first and does nothing when its result is already in place, so 
 | S2 | Secret (4.3) | A source already holds a valid secret | Remove what this run wrote, exit 1 |
 | S3 | Public URL (4.5): validate and record | The URL equals the saved one | Exit 2. Nothing changed |
 | S4 | Service (4.4): render, install, start, wait for the socket | The unit file is identical, loaded, and the socket answers | Unload the new unit, restore the previous file if there was one, print the last 20 log lines, exit 1 |
-| S5 | Tunnel start (4.5), when confirmed | `tailscale funnel status` already lists the port | Report it and continue to S8. S6 is skipped |
+| S5 | Tunnel start (4.5), when confirmed | `tailscale serve status --json` shows the `/webhook` handler on 443 proxying to the daemon, with Funnel on | Report it and continue to S8. S6 is skipped. Exit 1 |
 | S6 | Webhook per target (4.6): list, then create or adopt | A matching hook exists | That target is reported failed; other targets continue |
 | S7 | Verify per target: ping, then watch the daemon's `last_ping_at` | n/a | A hook this run created is deleted (choice 11.9). An adopted hook is left alone |
 | S8 | Skill (3.4) | The file's hash matches | Report and continue |
@@ -199,15 +199,17 @@ Rules that hold across steps:
 
 | Tunnel | Command printed | Public URL | Note |
 |---|---|---|---|
-| cloudflared, named | `cloudflared tunnel login`, `create <name>`, `route dns <name> <host>`, `run <name>` | `https://<host>/webhook` | Stable hostname. The ingress step that points the tunnel at port 18470 is **Open** |
+| cloudflared, named | `cloudflared tunnel login`, `create <name>`, `route dns <name> <host>`, `run <name>` | `https://<host>/webhook` | Stable hostname. The ingress rules are in [tunnels.md](tunnels.md) |
 | cloudflared, quick | `cloudflared tunnel --url http://localhost:18470` | `https://<random>.trycloudflare.com/webhook` | A new hostname on every run, so a registered hook goes stale at the next restart |
-| Tailscale Funnel | `tailscale funnel --bg 18470` | `https://<machine>.<tailnet>.ts.net/webhook` | Publishes the port to the internet. MagicDNS, HTTPS and node-attribute prerequisites are **Open** |
-| smee | `smee --url <channel> --target http://127.0.0.1:18470/webhook` | The channel URL | The URL is a credential (spec §7). The flags are **Open** |
+| Tailscale Funnel | `tailscale funnel --bg --https=443 --set-path=/webhook http://127.0.0.1:18470/webhook` | `https://<machine>.<tailnet>.ts.net/webhook` | Publishes `/webhook` to the internet. Prerequisites (tailscale.com/kb/1223/funnel): v1.38.3 or later, MagicDNS, HTTPS certificates, the `funnel` node attribute, and port 443, 8443 or 10000 |
+| smee | `smee --url <channel> --target http://127.0.0.1:18470/webhook` | The channel URL | The URL is a credential (spec §7). Flags checked against smee-client's `bin/smee.js` |
 
 - **URL rules.** `https` only; at most 2,048 characters; no userinfo, query or fragment; a DNS name, not an IP literal or `localhost`; port absent or one of 443, 8443, 10000, except that a `smee.io` URL may not name a port; path exactly `/webhook`, or one path segment on `smee.io`.
 - **Trial URLs.** A host under `trycloudflare.com` or equal to `smee.io` needs `--allow-trial-url`, or a second typed confirmation, before S6 registers a hook against it.
 - **Allow-host.** The URL's host goes into the unit as `--allow-host`, at most 4 hosts. What each tunnel sends as `Host` is still **Open** (spec §11, item 5). S7 reports a rise in the host-rejection counter and names this as the cause.
-- **Funnel's hostname.** With `--start-tunnel tailscale`, S3 still needs the `ts.net` name before S5 runs. It comes from `--public-url`; reading it from `tailscale status` instead is **Open** (M5) and belongs to PR 6.
+- **Funnel's hostname.** With `--start-tunnel tailscale`, S1 reads `tailscale status --json` and `tailscale serve status --json` before anything changes. The public URL is `https://` plus `Self.DNSName` without its trailing dot, plus `/webhook`, and S3 records it with that host as `--allow-host`. A `--public-url` that names another URL is a usage error (exit 2).
+- **Funnel preconditions.** The node must be `Running`, with `https` and `funnel` in its capabilities and 443 in its `funnel-ports` capability. Funnel is turned on per host and port, so S5 refuses when port 443 holds anything but this daemon's `/webhook` handler: another path, a TCP forward, a foreground session, or Funnel on another host's 443. It changes no serve config it did not make.
+- **Funnel start.** S5 records the tunnel with `started_by_setup: true`, runs the command above with `--yes`, and reads serve status back, since exit 0 does not prove the handler exists. If the read-back fails, it removes the handler only when it proxies to the daemon, and clears the record. A handler already present and proxying to the daemon is adopted and recorded with `started_by_setup: false`. Every `tailscale` call has the 10 s tool timeout.
 - **A smee URL** is shown as `https://smee.io/<redacted>` in all output, including `--dry-run`, and is stored only in the 0600 state file and in the hook itself.
 - Changing the public URL re-renders the unit and restarts the daemon. Until persistence lands that empties the dedupe set and state cache (spec §10.4), and the confirmation prompt says so.
 
@@ -253,7 +255,7 @@ Failure handling:
 
 `~/.gh-run-tap/setup.json`, mode 0600, written to a temp file and renamed. It is `setup`'s memory of what it did (choice 11.10), and `serve` never reads it.
 
-Fields: `v`, `secret_store`, `secret_created`, `service` (kind, unit path, binary path), `service_skipped` (set by `--no-service`), `public_url`, `allow_hosts`, `tunnel` (kind, `started_by_setup`), `hooks` (scope, target, id, `created`), `skills` (path, sha256). It holds no secret. It can hold a smee URL, hence the mode.
+Fields: `v`, `secret_store`, `secret_created`, `service` (kind, unit path, binary path), `service_skipped` (set by `--no-service`), `public_url`, `allow_hosts`, `tunnel` (kind, `started_by_setup`, and for a Funnel `https_port`, `path`, `host`, `target`), `hooks` (scope, target, id, `created`), `skills` (path, sha256). It holds no secret. It can hold a smee URL, hence the mode.
 
 ## 5. `doctor` and `uninstall`
 
@@ -270,7 +272,7 @@ Read-only. It prints one line per check with `ok`, `warn` or `fail` and a fix, a
 | D5 | Service: unit present, equal to what `setup` would render, loaded; last exit status | Absent or not loaded. A systemd unit that is enabled but not active is named as a possible restart loop. Warns on drift, on a state file it cannot read, and after `--no-service` |
 | D6 | Daemon: the socket answers `hello` and `status` within 2 s | No answer |
 | D7 | Receiver: `started_at`, rejection counters, age of `last_ping_at` and `last_delivery_at` | Never. Warns when no ping has ever arrived |
-| D8 | Public URL: the saved host is among the unit's `--allow-host` values | A saved URL whose host is not allowed |
+| D8 | Public URL: the saved host is among the unit's `--allow-host` values | A saved URL whose host is not allowed. Warns when a recorded Funnel no longer serves `/webhook` with Funnel on, or `tailscale` cannot be read |
 | D9 | Skill: the plugin copy or an installed copy exists and matches the embedded file | Never. Warns when absent or edited |
 | D10 | Hooks, with `--remote` only: each recorded hook exists, is active, includes `workflow_run` and has the saved URL | A recorded hook is gone or changed. For a changed adopted hook the fix is a `setup` re-run, which drops its record (4.6, step 1); for an inactive one, reactivate or delete it first |
 
@@ -278,16 +280,16 @@ After `setup --no-service` the state file records the skip, so D5 warns `skipped
 
 D2 reads the binary's own command table, so `doctor` builds on `main` before PR #4 merges and reports the three commands as absent without failing. D6 uses the Slice 1 `tapsock` client, not `tapclient`. A default run executes 9 checks, and 10 with `--remote`. Each check arrives with the PR that builds what it inspects (section 12): 6 after PR 2, 7 after PR 3, 8 after PR 4 (9 with `--remote`), and all of them after PR 5.
 
-### 5.2 `gh-run-tap uninstall [--dry-run] [--non-interactive] [--hooks] [--skill] [--secret]`
+### 5.2 `gh-run-tap uninstall [--dry-run] [--non-interactive] [--hooks] [--tunnel] [--skill] [--secret]`
 
-Reverses `setup` from the state file, in this order: hooks, service, skill, secret, state file.
+Reverses `setup` from the state file, in this order: hooks, tunnel, service, skill, secret, state file.
 
-- The service and unit file are removed by default. On Linux a present unit is always disabled, since a unit in a restart loop is enabled but not active. Hooks, skill and secret each need their flag or a typed confirmation.
+- The service and unit file are removed by default. On Linux a present unit is always disabled, since a unit in a restart loop is enabled but not active. Hooks, tunnel, skill and secret each need their flag or a typed confirmation.
 - `--hooks` deletes only hooks recorded with `created: true`. An adopted hook is listed and left.
 - A failed hook delete stops the run before the secret is touched, so the hook can still be verified and removed later.
 - A skill file is removed only when its hash matches the recorded one.
 - `--secret` removes a secret that `setup` created: the store named by `secret_store` when `secret_created` is set. A secret in any other store needs a typed confirmation, and under `--non-interactive` it is left and reported. A store query that fails, such as a locked Keychain, fails the run and leaves the state file as it was.
-- A tunnel that `setup` started is not stopped. `uninstall` prints the command for it, because `tailscale funnel reset` may clear Funnels that `setup` did not start. What it clears is **Open** (M5).
+- `--tunnel` removes a Funnel recorded with `started_by_setup: true` by running `tailscale serve --https=443 --set-path=/webhook off`, which removes that one handler and leaves the node's other serve handlers. It runs only when the node's name still matches the record and the handler still proxies to the daemon; a handler already gone counts as removed. It never runs `tailscale funnel reset` or `tailscale serve reset`: both clear every handler on the node (`cmd/tailscale/cli/serve_v2.go` in github.com/tailscale/tailscale, and tailscale.com/kb/1242/tailscale-serve). An adopted Funnel is left and its `off` command printed. A failed `off` stops the run before the service is touched.
 
 ## 6. Release and distribution
 
@@ -377,7 +379,7 @@ M1. `security -i` fed from a pipe creates the item, and `find-generic-password -
 M2. Keychain under launchd: the installed LaunchAgent starts the daemon after a reboot, before and after first unlock, and over SSH with no GUI session. Record which cases fail.
 M3. On a Linux machine with systemd: `setup --non-interactive`, a logout, and a reboot with and without lingering.
 M4. In a throwaway repo: `setup --repo` creates a hook, the ping arrives, a second run adopts it, `uninstall --hooks` deletes it. Record the ping and delete status codes, the ping body's hook id field, and the ping latency.
-M5. For each tunnel: the `Host` it sends, whether the body arrives byte-identical (spec §11, items 4 and 5), and the Funnel prerequisites.
+M5. For each tunnel: the `Host` it sends and whether the body arrives byte-identical (spec §11, items 4 and 5). For Funnel also: `setup --start-tunnel tailscale` on a node with the prerequisites, a ping through it, a second run that changes nothing, and `uninstall --tunnel` leaving a second serve handler on another port in place. Record the `Proxy` string serve status stores for the target.
 M6. `brew install bmcreations/tap/gh-run-tap` on macOS and on Linux, then `gh-run-tap version` and `setup --dry-run`.
 M7. Skill discovery from `~/.agents/skills` in Codex, Cursor, OpenCode and Antigravity, and from the plugin in Claude Code. Record which harness lists the skill.
 M8. One fresh-machine run on each OS, timed from install to the first `run` line.

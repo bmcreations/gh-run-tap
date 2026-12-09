@@ -231,6 +231,8 @@ Slice 1 omits: the `stream` and `t3` commands, the `wait` tool, persistence, dae
 
 ## 7. Tunnel recipes (outline; written in Slice 2+)
 
+The recipes are written in [tunnels.md](tunnels.md); `setup` now creates the hook and stores the secret. The outline below is the original plan.
+
 Each recipe has the same parts: prerequisites; the command that exposes `127.0.0.1:18470`; the `--allow-host` value; creating the repo webhook with content type `application/json`, only the `workflow_run` event, and the secret; storing the secret in the Keychain; confirming with the hook's `ping` and `last_ping_at`. The permission needed to create a hook is confirmed when the recipes are written.
 
 | Tunnel | Security notes the recipe must carry |

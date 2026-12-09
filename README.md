@@ -11,7 +11,7 @@ The design and its open questions are in [docs/spec.md](docs/spec.md) and [docs/
 
 ## Status
 
-Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts, secret rotation and `setup --start-tunnel`. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
+Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts and secret rotation. `setup --start-tunnel tailscale` has run only against a fake `tailscale`; the live Funnel test (slice 3 spec, M5) is still open. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
 
 ## Install
 
@@ -36,7 +36,7 @@ Then connect an agent. The MCP routes below run `gh-run-tap mcp` from the binary
 { "mcpServers": { "gh-run-tap": { "command": "gh-run-tap", "args": ["mcp"] } } }
 ```
 
-Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. `gh-run-tap doctor` checks each piece. `gh-run-tap uninstall` removes the service. The webhooks setup created, the skill and the secret go too only when you pass `--hooks`, `--skill` or `--secret`, or type yes when it asks about each.
+Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. For the public URL, run one of the tunnels in [docs/tunnels.md](docs/tunnels.md), or pass `--start-tunnel tailscale` to have setup publish `/webhook` with Tailscale Funnel. `gh-run-tap doctor` checks each piece. `gh-run-tap uninstall` removes the service. The webhooks setup created, the Funnel it started, the skill and the secret go too only when you pass `--hooks`, `--tunnel`, `--skill` or `--secret`, or type yes when it asks about each.
 
 ## Build and test
 
@@ -85,7 +85,7 @@ gh-run-tap t3     --thread <id> --repo acme/app --pr 42 [--all-states] [--max-me
 
 `t3` takes the thread from `--thread` or `GH_RUN_TAP_T3_THREAD`. Each message arrives in the thread as a turn, so it forwards `completed` states only by default, batches states that arrive within 10 s, sends up to 3 messages in a burst and then one a minute, and stops with exit 5 after `--max-messages`. It runs `t3 thread send <id> -` with the message on stdin and without `GH_RUN_TAP_SECRET` in the child's environment; `t3` keeps its own credentials. It checks the thread with `t3 thread show` before subscribing. `--dry-run` prints the messages instead of running `t3`.
 
-Tunnel recipes (smee-client, cloudflared, Tailscale Funnel) come after the live tests in section 11 of the spec, since whether each tunnel passes the body byte-identical, and which `Host` it sends, is not yet known.
+[docs/tunnels.md](docs/tunnels.md) has recipes for a Cloudflare tunnel, Tailscale Funnel and smee.io. Whether each tunnel passes the body byte-identical, and which `Host` it sends, is not yet tested.
 
 ## Licence
 
