@@ -2,11 +2,14 @@ package onboard
 
 import (
 	"context"
+	"io"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/testkit"
 )
@@ -562,6 +565,27 @@ func TestUninstallHooks(t *testing.T) {
 			t.Errorf("plan lacks %q:\n%s", want, h.stdout)
 		}
 	})
+
+	t.Run("Ctrl-C at the confirm", func(t *testing.T) {
+		h, id := prepare(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h.env.StdinTTY = true
+		h.env.Stdin = readFunc(func(p []byte) (int, error) {
+			cancel()
+			return copy(p, "y\n"), nil
+		})
+		if code := Uninstall(ctx, h.env, nil); code != ExitSIGINT {
+			t.Fatalf("exit %d, want %d\n%s", code, ExitSIGINT, h.output())
+		}
+		if len(h.ghAPI("DELETE")) != 0 || !h.sys.loaded {
+			t.Errorf("acted after the signal: %v", h.callNames())
+		}
+		want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: id, Created: true}}
+		if !reflect.DeepEqual(h.state().Hooks, want) {
+			t.Errorf("hooks = %+v", h.state().Hooks)
+		}
+	})
 }
 
 // D8 and D10.
@@ -644,5 +668,160 @@ func TestHookTrialConfirm(t *testing.T) {
 		if answer == "n" && len(h.ghAPI("GET")) != 0 {
 			t.Errorf("listed hooks after No: %v", h.callNames())
 		}
+	}
+}
+
+// A signal during S7 deletes the hook this run created, drops it from the
+// state file and exits 130 or 143. An adopted hook is left on GitHub.
+func TestHookSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  int
+		// at is the gh api call the signal arrives during.
+		at    string
+		adopt bool
+	}{
+		{name: "SIGINT during the ping wait", at: "/pings", want: ExitSIGINT},
+		{name: "SIGTERM during the ping wait", cause: ErrSIGTERM, at: "/pings", want: ExitSIGTERM},
+		{name: "SIGINT during the create", at: "/hooks", want: ExitSIGINT},
+		{name: "SIGINT, adopted", at: "/pings", want: ExitSIGINT, adopt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := withURL(t)
+			if tc.adopt {
+				h.sys.gh.add("repos/o/r", fakeHook{ID: 77, Active: true, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			h.sys.onRun = func(c sysexec.Cmd) {
+				if c.Path == ghBin && len(c.Args) > 6 && c.Args[4] == "POST" && strings.HasSuffix(c.Args[6], tc.at) {
+					cancel(tc.cause)
+				}
+			}
+			if code := Setup(ctx, h.env, []string{"--non-interactive", "--repo", "o/r"}); code != tc.want {
+				t.Fatalf("exit %d, want %d\n%s", code, tc.want, h.output())
+			}
+			if len(h.state().Hooks) != 0 {
+				t.Errorf("hooks recorded: %+v", h.state().Hooks)
+			}
+			deletes := h.ghAPI("DELETE")
+			if tc.adopt {
+				if len(deletes) != 0 || len(h.sys.gh.hooks["repos/o/r"]) != 1 {
+					t.Errorf("adopted hook touched: deletes %v", deletes)
+				}
+				return
+			}
+			if len(deletes) != 1 || len(h.sys.gh.hooks["repos/o/r"]) != 0 {
+				t.Errorf("created hook not deleted: deletes %v", deletes)
+			}
+			if !strings.Contains(h.stdout.String(), "deleted it") {
+				t.Errorf("output:\n%s", h.output())
+			}
+		})
+	}
+}
+
+// Ctrl-C at an S3 or S6 prompt ends the run as No: an Enter or y typed
+// after the signal creates nothing.
+func TestHookPromptSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		url   string
+		lines []string
+		// at is the index of the line whose read the signal arrives
+		// during.
+		at int
+	}{
+		{name: "public URL", lines: []string{"https://other.example.com/webhook"}, at: 0},
+		{name: "target", lines: []string{"", "o/r"}, at: 1},
+		{name: "target confirm", lines: []string{"", "o/r", "y"}, at: 2},
+		{name: "trial confirm", url: "https://abc-def.trycloudflare.com/webhook", lines: []string{"", "y"}, at: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, "linux")
+			url := hookURL
+			if tc.url != "" {
+				url = tc.url
+			}
+			if code := h.setup("--non-interactive", "--public-url", url); code != ExitOK {
+				t.Fatalf("setup: exit %d\n%s", code, h.output())
+			}
+			h.sys.reset()
+			before := h.state()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			n := 0
+			h.env.StdinTTY = true
+			h.env.Stdin = readFunc(func(p []byte) (int, error) {
+				if n >= len(tc.lines) {
+					return 0, io.EOF
+				}
+				if n == tc.at {
+					cancel()
+				}
+				l := tc.lines[n]
+				n++
+				return copy(p, l+"\n"), nil
+			})
+			var args []string
+			if tc.url != "" {
+				args = []string{"--repo", "o/r"}
+			}
+			if code := Setup(ctx, h.env, args); code != ExitSIGINT {
+				t.Fatalf("exit %d, want %d\n%s", code, ExitSIGINT, h.output())
+			}
+			if len(h.ghAPI("POST")) != 0 || len(h.ghAPI("GET")) != 0 {
+				t.Errorf("gh api after the signal: %v", h.callNames())
+			}
+			if after := h.state(); after.PublicURL != before.PublicURL || len(after.Hooks) != 0 {
+				t.Errorf("state changed: %+v", after)
+			}
+		})
+	}
+}
+
+// One PingWait deadline bounds the ping wait: probes that hang until their
+// timeout do not stretch it to PingWait/PingPoll probe timeouts.
+func TestHookPingDeadline(t *testing.T) {
+	h := withURL(t)
+	h.sys.gh.dropPings = true
+	// The wait runs from the ping request to the rollback DELETE; doctor
+	// probes after that.
+	var pingAt, deleteAt time.Time
+	h.sys.onRun = func(c sysexec.Cmd) {
+		switch {
+		case c.Path != ghBin || len(c.Args) < 7:
+		case strings.HasSuffix(c.Args[6], "/pings"):
+			pingAt = h.now
+		case c.Args[4] == "DELETE":
+			deleteAt = h.now
+		}
+	}
+	probes := 0
+	h.env.Probe = func(ctx context.Context, sock string) (*hub.Status, error) {
+		if pingAt.IsZero() {
+			return h.probe(ctx, sock)
+		}
+		// Hang until the probe's own timeout, on the fake clock.
+		probes++
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("probe without a deadline")
+		}
+		h.now = h.now.Add(time.Until(d))
+		return nil, context.DeadlineExceeded
+	}
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("exit %d\n%s", code, h.output())
+	}
+	if waited := deleteAt.Sub(pingAt); waited > PingWait || waited < PingWait-ProbeTimeout {
+		t.Errorf("waited %v for the ping, want at most %v", waited, PingWait)
+	}
+	if probes == 0 {
+		t.Error("no probe after the ping")
+	}
+	if len(h.sys.gh.hooks["repos/o/r"]) != 0 {
+		t.Error("created hook not deleted")
 	}
 }
