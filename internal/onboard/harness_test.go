@@ -75,6 +75,11 @@ type fakeSys struct {
 	// failStop makes the next bootout or disable fail, after the unit
 	// has stopped, as a stop that times out does.
 	failStop bool
+	// bootoutLag keeps launchd listing a booted-out job, and refusing to
+	// bootstrap it, for that long after the bootout: the daemon is
+	// already down, but launchd has not finished tearing the job down.
+	bootoutLag  time.Duration
+	listedUntil time.Time
 	// enabled is systemd's unit file state, apart from loaded (active):
 	// a unit in a restart loop is enabled but not active.
 	enabled bool
@@ -133,12 +138,12 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 		svc := dom + "/" + Label
 		switch {
 		case len(a) == 2 && a[0] == "print" && a[1] == svc:
-			if !f.loaded {
+			if !f.loaded && !f.h.now.Before(f.listedUntil) {
 				return sysexec.Result{ExitCode: 113, Stderr: []byte("Could not find service")}
 			}
 			return sysexec.Result{Stdout: []byte(svc + " = {\n\tstate = running\n\tlast exit code = 0\n}\n")}
 		case len(a) == 3 && a[0] == "bootstrap" && a[1] == dom:
-			if f.loaded {
+			if f.loaded || f.h.now.Before(f.listedUntil) {
 				return sysexec.Result{ExitCode: 5, Stderr: []byte("Bootstrap failed: 5: Input/output error")}
 			}
 			if f.failBootstrap {
@@ -152,6 +157,7 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 				return sysexec.Result{ExitCode: 3}
 			}
 			f.loaded = false
+			f.listedUntil = f.h.now.Add(f.bootoutLag)
 			if f.failStop {
 				f.failStop = false
 				return sysexec.Result{ExitCode: 5, Stderr: []byte("Boot-out failed: 5: Input/output error")}

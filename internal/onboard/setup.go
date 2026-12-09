@@ -705,13 +705,7 @@ func (s *setupRun) install(ctx context.Context, u UnitSpec, want, old []byte, ha
 	m := s.mgr
 	if loaded {
 		if err := m.stop(ctx); err != nil {
-			// Nothing is written yet; only the stop may have taken
-			// effect. Start the previous unit again unless it still runs.
-			if on, lerr := m.loaded(ctx); lerr == nil && !on {
-				if serr := m.start(ctx); serr != nil {
-					s.e.logf("starting the previous unit again: %v", serr)
-				}
-			}
+			s.restartPrevious(ctx)
 			return s.fail("stopping the running daemon: %v", err)
 		}
 	}
@@ -771,6 +765,26 @@ func (s *setupRun) install(ctx context.Context, u UnitSpec, want, old []byte, ha
 		s.note("service: a user unit stops at logout unless lingering is on; to keep it running, run: loginctl enable-linger")
 	}
 	return ExitOK
+}
+
+// restartPrevious runs after a failed stop, before anything is written,
+// and starts the previous unit again unless it still runs. launchd can
+// finish a bootout after stop gave up waiting for it, and a bootstrap
+// fails while the job is still listed, so on launchd it waits up to
+// ReadyTimeout more for the job to go before it bootstraps.
+func (s *setupRun) restartPrevious(ctx context.Context) {
+	m := s.mgr
+	if m.kind == kindLaunchd {
+		if !m.waitUnlisted(ctx) {
+			s.e.logf("launchctl still lists %s; gh-run-tap doctor shows whether the daemon runs, and gh-run-tap setup starts it again", Label)
+			return
+		}
+	} else if on, err := m.loaded(ctx); err != nil || on {
+		return
+	}
+	if err := m.start(ctx); err != nil {
+		s.e.logf("starting the previous unit again: %v", err)
+	}
 }
 
 // waitReady polls the socket status every ReadyPoll, at most ReadyProbes

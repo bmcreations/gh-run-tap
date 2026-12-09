@@ -187,15 +187,22 @@ func (m *manager) start(ctx context.Context) error { return m.runAll(ctx, m.star
 
 // stop unloads the unit and, for launchd, waits until print no longer
 // finds it, since a bootstrap right after a bootout can fail while the
-// old job is still being torn down. The wait is ReadyTimeout in all,
-// prints included.
+// old job is still being torn down.
 func (m *manager) stop(ctx context.Context) error {
 	if err := m.runAll(ctx, m.stopCmds()); err != nil {
 		return err
 	}
-	if m.kind != kindLaunchd {
+	if m.kind != kindLaunchd || m.waitUnlisted(ctx) {
 		return nil
 	}
+	return fmt.Errorf("launchctl still lists %s %v after bootout", Label, ReadyTimeout)
+}
+
+// waitUnlisted polls launchctl print every ReadyPoll until it no longer
+// finds the unit, at most ReadyProbes times and ReadyTimeout in all,
+// prints included. A print that fails counts as still listed. A signal
+// does not cut the wait short. It reports whether the unit went away.
+func (m *manager) waitUnlisted(ctx context.Context) bool {
 	deadline := m.env.Now().Add(ReadyTimeout)
 	for i := 0; i < ReadyProbes; i++ {
 		left := deadline.Sub(m.env.Now())
@@ -204,17 +211,17 @@ func (m *manager) stop(ctx context.Context) error {
 		}
 		if i > 0 {
 			if err := m.env.Sleep(context.WithoutCancel(ctx), min(ReadyPoll, left)); err != nil {
-				return err
+				return false
 			}
 			if left = deadline.Sub(m.env.Now()); left <= 0 {
 				break
 			}
 		}
 		if on, err := m.loadedWithin(ctx, left); err == nil && !on {
-			return nil
+			return true
 		}
 	}
-	return fmt.Errorf("launchctl still lists %s %v after bootout", Label, ReadyTimeout)
+	return false
 }
 
 func (m *manager) afterRemove(ctx context.Context) error {

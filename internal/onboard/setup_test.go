@@ -533,7 +533,9 @@ func TestSetupReadinessBounded(t *testing.T) {
 	}
 }
 
-// The launchd stop poll is bounded the same way.
+// The launchd stop poll is bounded the same way, and so is the wait for
+// the job to go before the previous unit starts again: two ReadyTimeout
+// windows in all.
 func TestSetupStopPollBounded(t *testing.T) {
 	h := configured(t, "darwin")
 	os.WriteFile(h.unitPath(), []byte("hand-edited\n"), 0o644)
@@ -557,8 +559,12 @@ func TestSetupStopPollBounded(t *testing.T) {
 	if !strings.Contains(h.stderr.String(), "still lists") {
 		t.Errorf("stderr:\n%s", h.stderr)
 	}
-	if took := h.now.Sub(start); took > ReadyTimeout+3*ProbeTimeout {
+	if took := h.now.Sub(start); took > 2*ReadyTimeout+3*ProbeTimeout {
 		t.Errorf("stop poll took %v over %d prints", took, prints)
+	}
+	// The job never went away, so nothing tried to bootstrap over it.
+	if h.indexOf("launchctl bootstrap") >= 0 {
+		t.Errorf("bootstrap while the job was listed: %q", h.callNames())
 	}
 }
 
@@ -583,6 +589,49 @@ func TestSetupFailedStopRestarts(t *testing.T) {
 				t.Errorf("unit file = %q", b)
 			}
 		})
+	}
+}
+
+// launchd can finish a bootout after stop gave up waiting for it. Setup
+// still fails, but it bootstraps the previous unit once launchd lets go
+// of the job instead of leaving the daemon stopped.
+func TestSetupSlowBootoutRestarts(t *testing.T) {
+	h := configured(t, "darwin")
+	os.WriteFile(h.unitPath(), []byte("hand-edited\n"), 0o644)
+	h.sys.bootoutLag = ReadyTimeout + 2*ReadyPoll
+	if code := h.setup("--non-interactive"); code != ExitFailed {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(h.stderr.String(), "stopping the running daemon") {
+		t.Errorf("stderr:\n%s", h.stderr)
+	}
+	// After the bootout: a print that no longer finds the job, then a
+	// bootstrap that succeeds.
+	calls := h.sys.calls()
+	bootout := h.indexOf("launchctl bootout")
+	gone, restarted := -1, -1
+	for i := bootout + 1; bootout >= 0 && i < len(calls); i++ {
+		c := calls[i]
+		switch c.cmd.Args[0] {
+		case "print":
+			if gone < 0 && c.res.ExitCode != 0 {
+				gone = i
+			}
+		case "bootstrap":
+			if gone >= 0 && c.res.ExitCode == 0 {
+				restarted = i
+			}
+		}
+	}
+	if bootout < 0 || gone < 0 || restarted < 0 {
+		t.Errorf("no bootstrap after launchd let go of the job: %q", h.callNames())
+	}
+	h.now = h.now.Add(h.sys.bootoutLag)
+	if !h.sys.loaded {
+		t.Errorf("the previous unit was left stopped: %q", h.callNames())
+	}
+	if b, _ := os.ReadFile(h.unitPath()); string(b) != "hand-edited\n" {
+		t.Errorf("unit file = %q", b)
 	}
 }
 
