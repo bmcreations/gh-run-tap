@@ -332,3 +332,39 @@ func TestListShowsRuns(t *testing.T) {
 		t.Error("Ingest alone set last_delivery_at; the receiver records it")
 	}
 }
+
+// The dedupe set holds the last DedupeMax delivery GUIDs for at most
+// DedupeTTL: the oldest GUID is forgotten once the set overflows, and any
+// GUID once it is older than the TTL.
+func TestDedupeCapAndTTL(t *testing.T) {
+	h, c := newHub()
+	base := ev(t, testkit.Fixture(t, "completed.payload.json"))
+	with := func(guid string) *event.Event {
+		e := base.Clone()
+		e.Delivery = guid
+		return e
+	}
+
+	h.Ingest(with("first"))
+	for i := 1; i < hub.DedupeMax; i++ {
+		h.Ingest(with("fill-" + strconv.Itoa(i)))
+	}
+	if v, _ := h.Ingest(with("first")); v != hub.Duplicate {
+		t.Fatalf("first GUID with the set full = %s, want duplicate", v)
+	}
+	h.Ingest(with("overflow"))
+	if v, _ := h.Ingest(with("first")); v == hub.Duplicate {
+		t.Fatal("first GUID still a duplicate after the set overflowed")
+	}
+
+	h, c = newHub()
+	h.Ingest(with("old"))
+	c.add(hub.DedupeTTL)
+	if v, _ := h.Ingest(with("old")); v != hub.Duplicate {
+		t.Fatalf("GUID at exactly the TTL = %s, want duplicate", v)
+	}
+	c.add(time.Second)
+	if v, _ := h.Ingest(with("old")); v == hub.Duplicate {
+		t.Fatal("GUID still a duplicate after the TTL")
+	}
+}

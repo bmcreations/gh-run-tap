@@ -299,8 +299,9 @@ func startServer(t *testing.T) (string, *hub.Hub) {
 	return ln.Addr().String(), hb
 }
 
-// Check 3 over a real connection: a chunked body with no Content-Length,
-// and one whose Content-Length understates it, are both cut at the cap.
+// Check 3 over a real connection: a chunked body with no Content-Length is
+// cut at the cap. A Content-Length that understates the body needs no case
+// here: net/http reads only that many bytes as the body.
 func TestBodyCapOverHTTP(t *testing.T) {
 	addr, _ := startServer(t)
 	over := bytes.Repeat([]byte("a"), receiver.MaxBody+1)
