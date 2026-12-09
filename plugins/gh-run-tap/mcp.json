@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "gh-run-tap": {
-      "command": "${CURSOR_PLUGIN_ROOT}/scripts/gh-run-tap-mcp"
+      "command": "gh-run-tap",
+      "args": ["mcp"]
     }
   }
 }

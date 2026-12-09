@@ -69,10 +69,14 @@ func TestManifestsAgree(t *testing.T) {
 	readJSON(t, "plugins/gh-run-tap/.cursor-plugin/plugin.json", &cursorPlugin)
 	// Claude Code reads .mcp.json at the plugin root; Cursor's plugin docs
 	// document mcp.json, without the dot, and no inline mcpServers field.
-	var mcp, cursorMCP struct {
+	// readJSON fails the test when either file is missing.
+	var mcp struct {
 		MCPServers map[string]mcpServer `json:"mcpServers"`
 	}
 	readJSON(t, "plugins/gh-run-tap/.mcp.json", &mcp)
+	var cursorMCP struct {
+		MCPServers map[string]map[string]any `json:"mcpServers"`
+	}
 	readJSON(t, "plugins/gh-run-tap/mcp.json", &cursorMCP)
 	var server map[string]any
 	readJSON(t, "server.json", &server)
@@ -122,8 +126,16 @@ func TestManifestsAgree(t *testing.T) {
 	if got := mcp.MCPServers[pluginName].Command; got != "${CLAUDE_PLUGIN_ROOT}/"+launcher {
 		t.Errorf(".mcp.json command = %q", got)
 	}
-	if got := cursorMCP.MCPServers[pluginName].Command; got != "${CURSOR_PLUGIN_ROOT}/"+launcher {
-		t.Errorf("mcp.json command = %q", got)
+	// Cursor's docs do not say it expands ${CURSOR_PLUGIN_ROOT}, so the
+	// Cursor plugin runs gh-run-tap from PATH, the same entry as the
+	// README's install link (choice 11.4).
+	if len(cursorMCP.MCPServers) != 1 {
+		t.Errorf("mcp.json has %d servers, want 1", len(cursorMCP.MCPServers))
+	}
+	gb, _ := json.Marshal(cursorMCP.MCPServers[pluginName])
+	wb, _ := json.Marshal(readmeCursorConfig(t))
+	if !bytes.Equal(gb, wb) {
+		t.Errorf("mcp.json %s = %s, want the README link's %s", pluginName, gb, wb)
 	}
 	if cursorPlugin.MCPServers != nil {
 		t.Error("cursor plugin.json has an inline mcpServers field; the server belongs in mcp.json")
@@ -251,6 +263,18 @@ func TestServerJSON(t *testing.T) {
 // The README's Cursor install link decodes to the MCP server entry
 // {"command":"gh-run-tap","args":["mcp"]}.
 func TestReadmeCursorDeeplink(t *testing.T) {
+	want := map[string]any{"command": "gh-run-tap", "args": []any{"mcp"}}
+	gb, _ := json.Marshal(readmeCursorConfig(t))
+	wb, _ := json.Marshal(want)
+	if !bytes.Equal(gb, wb) {
+		t.Errorf("config = %s, want %s", gb, wb)
+	}
+}
+
+// readmeCursorConfig decodes the server entry in the README's one Cursor
+// install link.
+func readmeCursorConfig(t *testing.T) map[string]any {
+	t.Helper()
 	b, err := os.ReadFile("README.md")
 	if err != nil {
 		t.Fatal(err)
@@ -282,10 +306,5 @@ func TestReadmeCursorDeeplink(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("config is not JSON: %v", err)
 	}
-	want := map[string]any{"command": "gh-run-tap", "args": []any{"mcp"}}
-	gb, _ := json.Marshal(got)
-	wb, _ := json.Marshal(want)
-	if !bytes.Equal(gb, wb) {
-		t.Errorf("config = %s, want %s", gb, wb)
-	}
+	return got
 }
