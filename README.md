@@ -1,10 +1,17 @@
 # gh-run-tap
 
-gh-run-tap pushes GitHub Actions `workflow_run` state changes into a running agent session, so the agent hears when a run is requested, starts and finishes instead of polling `gh run`. GitHub sends the webhook through a tunnel to a local daemon, `gh-run-tap serve`. The daemon verifies it, keeps the latest state of each run in memory and fans it out over a Unix socket to adapters. The first adapter, `gh-run-tap mcp`, is a Claude Code channel server. The design and its open questions are in [docs/spec.md](docs/spec.md).
+gh-run-tap pushes GitHub Actions `workflow_run` state changes into a running agent session, so the agent hears when a run is requested, starts and finishes instead of polling `gh run`. GitHub sends the webhook through a tunnel to a local daemon, `gh-run-tap serve`. The daemon verifies it, keeps the latest state of each run in memory and fans it out over a Unix socket to adapters:
+
+- `gh-run-tap mcp`: a Claude Code channel server, with `subscribe`, `unsubscribe`, `list` and `wait` tools.
+- `gh-run-tap stream`: one key's run states as text or NDJSON lines, for an agent that can watch a background command.
+- `gh-run-tap wait`: blocks until one key's runs settle, complete or change, then prints a result and exits with a code that says whether any run failed.
+- `gh-run-tap t3`: sends one key's run states into a T3 Code thread with `t3 thread send`.
+
+The design and its open questions are in [docs/spec.md](docs/spec.md) and [docs/slice-2-spec.md](docs/slice-2-spec.md).
 
 ## Status
 
-Slice 1 is in progress: the daemon and the MCP channel adapter, with plugin packaging. Not built yet: the `stream` and `t3` commands, the `wait` tool, persistence across restarts, launchd and auto-start, and secret rotation. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
+Built: the daemon, the MCP channel adapter with plugin packaging, `stream`, `wait` and `t3`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts, launchd and auto-start, and secret rotation. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
 
 ## Install
 
@@ -48,6 +55,22 @@ With `--log-file`, `serve` writes its log to that file at mode 0600 instead of s
 The receiver listens on `127.0.0.1:18470` at `/webhook` and accepts only `127.0.0.1:<port>` and `localhost:<port>` as `Host` unless `--allow-host` adds one. The socket is `~/.gh-run-tap/tap.sock`, mode 0600 in a 0700 directory. The daemon refuses to start if that directory already exists with group or other permissions, and an flock on `tap.sock.lock` keeps a second daemon off the same socket.
 
 To load the channel in an interactive Claude Code session, add `gh-run-tap mcp` as an MCP server named `gh-run-tap` and start Claude Code with `--dangerously-load-development-channels server:gh-run-tap` (spec section 5). The plugin in `plugins/gh-run-tap` is the route for sessions started with `-p` or the Agent SDK, which ignore that flag: it needs a managed settings file that allows the plugin's channel and `--channels plugin:gh-run-tap@gh-run-tap`, and that combination has not been tested yet (spec section 11, item 7). The plugin's launcher looks for `gh-run-tap` in `GH_RUN_TAP_BIN`, `PATH`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `/home/linuxbrew/.linuxbrew/bin`, and never downloads one.
+
+### stream, wait and t3
+
+Each command takes one key: `--repo owner/name` plus exactly one of `--sha <hex>`, `--pr <n>` or `--workflow <name>`. Each needs a running daemon and exits 3 if it cannot reach it. stdout carries data only; logs go to stderr.
+
+```sh
+gh-run-tap stream --repo acme/app --sha 9f2c1ab [--only-final] [--json] [--ttl-minutes 1440]
+gh-run-tap wait   --repo acme/app --pr 42 [--until settled|completed|change] [--timeout 55s] [--after <cursor>] [--json]
+gh-run-tap t3     --thread <id> --repo acme/app --pr 42 [--all-states] [--max-messages 20] [--base-dir <dir>] [--dry-run]
+```
+
+`stream` prints one line per state, starting with its kind (`run`, `gap`, `down`, `expired`) so a workflow name cannot pass for a notice. It runs until the subscription expires, then exits 0.
+
+`wait` returns early when a run fails. It exits 0 when the runs matched with none red, 6 when any is red, 4 on timeout. The result carries a cursor; pass it to `--after` to wait for the next change. The MCP `wait` tool runs the same code.
+
+`t3` takes the thread from `--thread` or `GH_RUN_TAP_T3_THREAD`. Each message arrives in the thread as a turn, so it forwards `completed` states only by default, batches states that arrive within 10 s, sends up to 3 messages in a burst and then one a minute, and stops with exit 5 after `--max-messages`. It runs `t3 thread send <id> -` with the message on stdin and without `GH_RUN_TAP_SECRET` in the child's environment; `t3` keeps its own credentials. It checks the thread with `t3 thread show` before subscribing. `--dry-run` prints the messages instead of running `t3`.
 
 Tunnel recipes (smee-client, cloudflared, Tailscale Funnel) come after the live tests in section 11 of the spec, since whether each tunnel passes the body byte-identical, and which `Host` it sends, is not yet known.
 
