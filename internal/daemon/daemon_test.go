@@ -1,13 +1,16 @@
 package daemon_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -296,4 +299,47 @@ func TestCloseCleansUp(t *testing.T) {
 	if _, err := http.Get("http://" + addr + "/webhook"); err == nil {
 		t.Error("receiver still answering after Close")
 	}
+}
+
+// Check 9: everything the socket sends during a run (hello, subscribe reply,
+// event, list and status) is captured raw for the leak scan, and none of it
+// holds the secret.
+func TestSocketCarriesNoSecret(t *testing.T) {
+	d := start(t)
+	nc, err := net.Dial("unix", d.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	r := bufio.NewReader(nc)
+	read := func() string {
+		t.Helper()
+		nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		b, err := r.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		testkit.Record(b)
+		if strings.Contains(string(b), testkit.Secret) {
+			t.Fatalf("socket line holds the secret: %s", b)
+		}
+		return string(b)
+	}
+	send := func(line string) {
+		t.Helper()
+		if _, err := nc.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read() // hello
+	send(`{"op":"subscribe","repo":"octo-org/octo-repo","sha":"3484a3f"}`)
+	read()
+	postRun(t, d, "g1", testkit.Fixture(t, "completed.payload.json"))
+	if l := read(); !strings.Contains(l, `"type":"event"`) {
+		t.Fatalf("want event, got %s", l)
+	}
+	send(`{"op":"list"}`)
+	read()
+	send(`{"op":"status"}`)
+	read()
 }
