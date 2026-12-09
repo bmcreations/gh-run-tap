@@ -20,7 +20,7 @@ The tests use Unix sockets under `/tmp`, HTTP servers on a free loopback port, a
 
 ## Running
 
-`serve` reads the webhook secret from the first of three sources that holds one: `GH_RUN_TAP_SECRET`, the login Keychain item with service `gh-run-tap` and account `webhook-secret` (macOS only), then the file `~/.gh-run-tap/secret`. A Keychain error other than "not found", such as a locked Keychain or a `security` run that takes over 10 s, falls through to the file. The file holds one line, must be a regular file owned by you, and must have no group or other permissions; `serve` refuses it otherwise and names the path. `serve` refuses to start without a secret, or with one under 32 characters.
+`serve` reads the webhook secret from the first of three sources that holds one: `GH_RUN_TAP_SECRET`, the login Keychain item with service `gh-run-tap` and account `webhook-secret` (macOS only), then the file `~/.gh-run-tap/secret`. A Keychain error other than "not found", such as a `security` run that takes over 10 s, falls through to the file. The file holds one line, must be a regular file owned by you, and must have no group or other permissions; `serve` refuses it otherwise and names the path. `serve` refuses to start without a secret, or with one under 32 characters.
 
 ```sh
 # macOS: the Keychain
