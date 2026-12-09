@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
@@ -32,6 +33,7 @@ type Server struct {
 	log  *slog.Logger
 	path string
 	ln   net.Listener
+	lock *os.File
 
 	mu     sync.Mutex
 	conns  map[*conn]struct{}
@@ -39,23 +41,78 @@ type Server struct {
 	wg     sync.WaitGroup
 }
 
-// Listen creates the socket's directory with mode 0700, refuses to start
-// when another daemon answers on path, replaces a stale socket file and
-// listens with mode 0600.
+// Listen prepares the socket's directory, takes the daemon lock, refuses
+// to start when another daemon answers on path, replaces a stale socket
+// and listens with mode 0600.
+//
+// A directory Listen creates gets mode 0700. An existing one must be a
+// directory owned by this user with no group or other permissions; Listen
+// refuses rather than change it. The lock is an flock on path+".lock",
+// held until Close, so two daemons cannot remove each other's socket. Only
+// a socket is ever removed from path.
 func Listen(path string, h *hub.Hub, log *slog.Logger) (*Server, error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := socketDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
 		return nil, err
 	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another daemon holds %s.lock", path)
+		}
+		return nil, err
+	}
+	ln, err := listen(path)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return &Server{hub: h, log: log, path: path, ln: ln, lock: lock, conns: map[*conn]struct{}{}}, nil
+}
+
+func socketDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		return os.Chmod(dir, 0o700)
+	}
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case !fi.IsDir():
+		return fmt.Errorf("%s is not a directory", dir)
+	case !ok || int(st.Uid) != os.Getuid():
+		return fmt.Errorf("%s is not owned by this user", dir)
+	case fi.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("%s has mode %v; run chmod 700 on it", dir, fi.Mode().Perm())
+	}
+	return nil
+}
+
+// listen is called with the lock held.
+func listen(path string) (net.Listener, error) {
 	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 		c.Close()
 		return nil, fmt.Errorf("a daemon is already listening on %s", path)
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
 		return nil, err
+	case fi.Mode()&os.ModeSocket == 0:
+		return nil, fmt.Errorf("%s exists and is not a socket", path)
+	default:
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
 	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
@@ -65,7 +122,7 @@ func Listen(path string, h *hub.Hub, log *slog.Logger) (*Server, error) {
 		ln.Close()
 		return nil, err
 	}
-	return &Server{hub: h, log: log, path: path, ln: ln, conns: map[*conn]struct{}{}}, nil
+	return ln, nil
 }
 
 // Path returns the socket path.
@@ -109,7 +166,8 @@ func (s *Server) Serve() error {
 }
 
 // Close stops accepting, closes every connection, waits for their
-// goroutines and removes the socket file.
+// goroutines and releases the lock. Closing the listener removes the
+// socket file it created.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -127,7 +185,7 @@ func (s *Server) Close() error {
 		c.close()
 	}
 	s.wg.Wait()
-	os.Remove(s.path)
+	s.lock.Close()
 	return err
 }
 

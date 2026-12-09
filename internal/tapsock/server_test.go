@@ -153,6 +153,56 @@ func TestSecondDaemonRefusedAndStaleReplaced(t *testing.T) {
 	}
 }
 
+// Listen changes nothing it did not create: it refuses a loose directory
+// without chmodding it, and refuses a path that is not a socket without
+// removing it.
+func TestListenLeavesForeignFilesAlone(t *testing.T) {
+	loose := filepath.Join(testkit.SocketDir(t), "loose")
+	if err := os.Mkdir(loose, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(loose, 0o755)
+	if _, err := tapsock.Listen(filepath.Join(loose, "tap.sock"), hub.New(nil), testkit.Logger()); err == nil {
+		t.Error("Listen accepted a 0755 directory")
+	}
+	if fi, _ := os.Stat(loose); fi.Mode().Perm() != 0o755 {
+		t.Errorf("dir mode changed to %v", fi.Mode().Perm())
+	}
+
+	file := filepath.Join(testkit.SocketDir(t), "tap.sock")
+	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tapsock.Listen(file, hub.New(nil), testkit.Logger()); err == nil {
+		t.Error("Listen accepted a regular file at the socket path")
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "keep" {
+		t.Errorf("regular file at the socket path = %q, %v", b, err)
+	}
+}
+
+// The lock refuses a second daemon even when the first one's socket file
+// is gone, so the second cannot take over the path. Close releases it.
+func TestLockRefusesSecondDaemon(t *testing.T) {
+	s, _ := start(t)
+	if err := os.Remove(s.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tapsock.Listen(s.Path(), hub.New(nil), testkit.Logger()); err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("second daemon = %v, want a lock error", err)
+	}
+	if _, err := os.Lstat(s.Path()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("refused daemon left a socket file: %v", err)
+	}
+	s.Close()
+
+	s2, err := tapsock.Listen(s.Path(), hub.New(nil), testkit.Logger())
+	if err != nil {
+		t.Fatalf("Listen after the first daemon closed: %v", err)
+	}
+	s2.Close()
+}
+
 // Check 11: the 33rd connection gets an error line and is closed.
 func TestConnectionCap(t *testing.T) {
 	s, h := start(t)

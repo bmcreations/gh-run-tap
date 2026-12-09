@@ -27,7 +27,7 @@ security add-generic-password -s gh-run-tap -a webhook-secret -w   # prompts for
 gh-run-tap serve [--port 18470] [--allow-host <tunnel hostname>] [--socket ~/.gh-run-tap/tap.sock]
 ```
 
-The receiver listens on `127.0.0.1:18470` at `/webhook` and accepts only `127.0.0.1:<port>` and `localhost:<port>` as `Host` unless `--allow-host` adds one. The socket is `~/.gh-run-tap/tap.sock`, mode 0600 in a 0700 directory.
+The receiver listens on `127.0.0.1:18470` at `/webhook` and accepts only `127.0.0.1:<port>` and `localhost:<port>` as `Host` unless `--allow-host` adds one. The socket is `~/.gh-run-tap/tap.sock`, mode 0600 in a 0700 directory. The daemon refuses to start if that directory already exists with group or other permissions, and an flock on `tap.sock.lock` keeps a second daemon off the same socket.
 
 To load the channel in an interactive Claude Code session, add `gh-run-tap mcp` as an MCP server named `gh-run-tap` and start Claude Code with `--dangerously-load-development-channels server:gh-run-tap` (spec section 5). The plugin in `plugins/gh-run-tap` is the route for sessions started with `-p` or the Agent SDK, which ignore that flag: it needs a managed settings file that allows the plugin's channel and `--channels plugin:gh-run-tap@gh-run-tap`, and that combination has not been tested yet (spec section 11, item 7). The plugin's launcher looks for `gh-run-tap` in `GH_RUN_TAP_BIN`, `PATH`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
 
