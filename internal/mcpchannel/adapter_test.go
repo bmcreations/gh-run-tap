@@ -368,7 +368,7 @@ func TestInjectionOnChannel(t *testing.T) {
 	}
 }
 
-// With no daemon, the tools say how to start one.
+// With no daemon, the tools say how to set one up or start one.
 func TestNoDaemon(t *testing.T) {
 	p := startAdapter(t, filepath.Join(testkit.SocketDir(t), "missing.sock"))
 	p.initialize("2025-11-25")
@@ -377,7 +377,8 @@ func TestNoDaemon(t *testing.T) {
 		"list":      {},
 	} {
 		r, _ := p.call(tool, args)
-		if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, "gh-run-tap serve") {
+		if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, "gh-run-tap serve") ||
+			!strings.Contains(r.Content[0].Text, "gh-run-tap setup") {
 			t.Errorf("%s = %+v", tool, r)
 		}
 	}

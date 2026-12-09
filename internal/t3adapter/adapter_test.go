@@ -817,6 +817,9 @@ func TestExitCodes(t *testing.T) {
 		if c := r.exit(); c != ExitUnreachable {
 			t.Errorf("exit %d", c)
 		}
+		if !strings.Contains(r.logs.String(), "gh-run-tap setup") {
+			t.Errorf("logs do not name gh-run-tap setup:\n%s", r.logs)
+		}
 	})
 	t.Run("expiry", func(t *testing.T) {
 		r := newRig(t)

@@ -133,8 +133,8 @@ func TestWaitCLIExitCodes(t *testing.T) {
 			t.Errorf("%s: exit %d", c.name, code)
 		}
 	}
-	if code, _, _ := runNow(t, waitCmd, waitArgs(missing)...); code != exitUnreachable {
-		t.Errorf("unreachable: exit %d", code)
+	if code, _, errText := runNow(t, waitCmd, waitArgs(missing)...); code != exitUnreachable || !strings.Contains(errText, "gh-run-tap setup") {
+		t.Errorf("unreachable: exit %d, stderr %q", code, errText)
 	}
 	refused := sockPath(t)
 	refusingDaemon(t, refused, true)

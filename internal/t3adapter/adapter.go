@@ -100,6 +100,10 @@ type Stats struct {
 	Seen int
 }
 
+// msgUnreachable is logged when the daemon cannot be reached at connect or
+// subscribe.
+const msgUnreachable = "daemon unreachable; run gh-run-tap setup, or start it with gh-run-tap serve"
+
 // ValidThread checks a thread id: 1 to 256 printable ASCII bytes, no
 // whitespace, no leading '-'.
 func ValidThread(id string) error {
@@ -256,7 +260,7 @@ func Run(ctx context.Context, c Config) int {
 			return ExitInterrupted
 		}
 		if errors.Is(err, tapclient.ErrUnreachable) {
-			log.Error("daemon unreachable; run gh-run-tap setup, or start it with gh-run-tap serve")
+			log.Error(msgUnreachable)
 			return ExitUnreachable
 		}
 		log.Error("daemon refused the connection", "err", tapclient.ErrText(err))
@@ -278,7 +282,7 @@ func Run(ctx context.Context, c Config) int {
 		case ctx.Err() != nil:
 			return ExitInterrupted
 		case errors.Is(err, tapclient.ErrUnreachable):
-			log.Error("daemon unreachable; run gh-run-tap setup, or start it with gh-run-tap serve")
+			log.Error(msgUnreachable)
 			return ExitUnreachable
 		default:
 			log.Error("subscribe refused", "err", tapclient.ErrText(err))
