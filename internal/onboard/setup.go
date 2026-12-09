@@ -167,7 +167,8 @@ type setupRun struct {
 	urlChanged bool
 	// hooksFailed is set when S6 or S7 failed for any target.
 	hooksFailed bool
-	// skillFailed is set when S8 could not write a skill file.
+	// skillFailed is set when S8 could not write a skill file, or found a
+	// target it cannot use when the skill was asked for.
 	skillFailed bool
 }
 
