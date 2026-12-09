@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"strconv"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
 	"github.com/bmcreations/gh-run-tap/internal/hub"
+	"github.com/bmcreations/gh-run-tap/internal/tapclient"
 	"github.com/bmcreations/gh-run-tap/internal/tapsock"
 )
 
@@ -26,19 +25,7 @@ type SubscribeArgs struct {
 
 // RunState is one run's last known state as the tools report it. title is
 // left out on purpose: it never reaches the agent.
-type RunState struct {
-	Line       string    `json:"line"`
-	RunID      int64     `json:"run_id"`
-	Attempt    int64     `json:"attempt"`
-	Workflow   string    `json:"workflow"`
-	Action     string    `json:"action"`
-	Conclusion *string   `json:"conclusion"`
-	Status     string    `json:"status"`
-	SHA        string    `json:"sha"`
-	UpdatedAt  time.Time `json:"updated_at"`
-	Age        string    `json:"age"`
-	URL        string    `json:"url"`
-}
+type RunState = tapclient.RunState
 
 // SubscribeResult is the subscribe tool's result.
 type SubscribeResult struct {
@@ -97,63 +84,41 @@ func (a *Adapter) addTools() {
 	}, a.list)
 }
 
-func (a *Adapter) daemon(ctx context.Context) (*tapsock.Client, error) {
-	c, err := a.connect(ctx)
-	if err != nil {
-		return nil, errNoDaemon
+func (a *Adapter) daemon(ctx context.Context) error {
+	if err := a.sess.Connect(ctx); err != nil {
+		return errNoDaemon
 	}
-	return c, nil
+	return nil
+}
+
+// unreachable reports whether err means the daemon went away.
+func unreachable(err error) bool {
+	return errors.Is(err, tapclient.ErrUnreachable) || errors.Is(err, tapclient.ErrClosed) || errors.Is(err, tapsock.ErrClosed)
 }
 
 func (a *Adapter) subscribe(ctx context.Context, _ *mcp.CallToolRequest, in SubscribeArgs) (*mcp.CallToolResult, SubscribeResult, error) {
-	c, err := a.daemon(ctx)
-	if err != nil {
+	if err := a.daemon(ctx); err != nil {
 		return nil, SubscribeResult{}, err
 	}
-	req := tapsock.Request{
-		Op: "subscribe", Repo: in.Repo, SHA: in.SHA, PR: in.PR,
-		Workflow: in.Workflow, TTLMinutes: in.TTLMinutes,
-	}
-	var s *sub
-	r, err := c.Do(ctx, req, func(r *tapsock.Reply) {
-		// Runs on the reader before any later line, so an event for this
-		// subscription finds its mapping.
-		if r.SubID == "" {
-			return
-		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		a.nextID++
-		s = &sub{id: "s" + strconv.Itoa(a.nextID), n: a.nextID, req: req, daemonID: r.SubID}
-		if r.ExpiresAt != nil {
-			s.expiresAt = *r.ExpiresAt
-		}
-		a.subs[s.id] = s
-		a.byDaemon[r.SubID] = s.id
-	})
-	if err != nil {
-		if errors.Is(err, tapsock.ErrClosed) {
-			return nil, SubscribeResult{}, errNoDaemon
-		}
-		return nil, SubscribeResult{}, fmt.Errorf("subscribe refused: %s", errText(err))
-	}
-	if s == nil {
-		// The hook runs only for an ok reply with a sub_id. The error text
-		// is fixed so nothing from the daemon's line reaches the model.
-		a.log.Warn("daemon sent an unexpected reply to subscribe", "type", r.Type)
+	sub, err := a.sess.Subscribe(ctx, tapclient.Key{Repo: in.Repo, SHA: in.SHA, PR: in.PR, Workflow: in.Workflow},
+		tapclient.SubOptions{TTLMinutes: in.TTLMinutes})
+	switch {
+	case err == nil:
+	case unreachable(err):
+		return nil, SubscribeResult{}, errNoDaemon
+	case errors.Is(err, tapclient.ErrUnexpectedReply):
+		// The error text is fixed so nothing from the daemon's line
+		// reaches the model.
 		return nil, SubscribeResult{}, errors.New("subscribe failed: gh-run-tap serve sent an unexpected reply")
+	default:
+		return nil, SubscribeResult{}, fmt.Errorf("subscribe refused: %s", errText(err))
 	}
 
 	now := a.opts.Now()
-	out := SubscribeResult{SubID: s.id, ExpiresAt: s.expiresAt, Replayed: []RunState{}, Note: event.Sanitize(r.Note, lineCap)}
-	a.mu.Lock()
-	for _, e := range r.Replays {
-		out.Replayed = append(out.Replayed, runState(e, now))
-		// The session has now seen this state, so a replay after a
-		// reconnect must not push it again.
-		a.markLocked(runKey(e), runMark{attempt: e.Attempt, rank: event.Rank(e.Action)})
+	out := SubscribeResult{SubID: sub.ID, ExpiresAt: sub.ExpiresAt, Replayed: []RunState{}, Note: event.Sanitize(sub.Note, lineCap)}
+	for _, e := range sub.Replays {
+		out.Replayed = append(out.Replayed, tapclient.State(e, now, false))
 	}
-	a.mu.Unlock()
 
 	a.mu.Lock()
 	first := a.canaryID == ""
@@ -185,92 +150,33 @@ func (a *Adapter) subscribe(ctx context.Context, _ *mcp.CallToolRequest, in Subs
 }
 
 func (a *Adapter) unsubscribe(ctx context.Context, _ *mcp.CallToolRequest, in UnsubscribeArgs) (*mcp.CallToolResult, UnsubscribeResult, error) {
-	c, err := a.daemon(ctx)
-	if err != nil {
+	if err := a.daemon(ctx); err != nil {
 		return nil, UnsubscribeResult{}, err
 	}
-	s := a.removeSub(in.SubID)
-	if s == nil {
-		return nil, UnsubscribeResult{Removed: false}, nil
-	}
-	if s.daemonID != "" {
-		if _, err := c.Do(ctx, tapsock.Request{Op: "unsubscribe", SubID: s.daemonID}, nil); errors.Is(err, tapsock.ErrClosed) {
-			// The daemon dropped the connection, and the subscription with
-			// it; the reconnect will not re-send it.
-			a.log.Debug("unsubscribe after the daemon went away", "sub_id", s.id)
-		}
-	}
-	return nil, UnsubscribeResult{Removed: true}, nil
+	removed, _ := a.sess.Unsubscribe(ctx, in.SubID)
+	return nil, UnsubscribeResult{Removed: removed}, nil
 }
 
 func (a *Adapter) list(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, ListResult, error) {
-	c, err := a.daemon(ctx)
-	if err != nil {
+	if err := a.daemon(ctx); err != nil {
 		return nil, ListResult{}, err
 	}
-	r, err := c.Do(ctx, tapsock.Request{Op: "list"}, nil)
+	st, subs, err := a.sess.List(ctx)
 	if err != nil {
-		if errors.Is(err, tapsock.ErrClosed) {
+		if unreachable(err) {
 			return nil, ListResult{}, errNoDaemon
 		}
 		return nil, ListResult{}, fmt.Errorf("list failed: %s", errText(err))
 	}
-	out := ListResult{Subscriptions: []ListSub{}}
-	if r.Status != nil {
-		out.Receiver = *r.Status
-	}
+	out := ListResult{Receiver: st, Subscriptions: []ListSub{}}
 	a.mu.Lock()
 	out.CanarySentAt = a.canarySentAt
-	for _, si := range r.Subscriptions {
-		id, ok := a.byDaemon[si.ID]
-		if !ok {
-			continue
-		}
-		ls := ListSub{
-			SubID: id, Repo: event.Sanitize(si.Repo, metaValueCap), SHA: event.Sanitize(si.SHA, metaValueCap),
-			PR: si.PR, Workflow: event.Sanitize(si.Workflow, metaValueCap),
-			ExpiresAt: si.ExpiresAt, Runs: []RunState{},
-		}
-		for _, ri := range si.Runs {
-			ls.Runs = append(ls.Runs, cleanRun(RunState{
-				Line: ri.Line, RunID: ri.RunID, Attempt: ri.Attempt, Workflow: ri.Workflow,
-				Action: ri.Action, Conclusion: ri.Conclusion, Status: ri.Status, SHA: ri.SHA,
-				UpdatedAt: ri.UpdatedAt, Age: ri.Age, URL: ri.URL,
-			}))
-		}
-		out.Subscriptions = append(out.Subscriptions, ls)
-	}
-	order := map[string]int{}
-	for id, s := range a.subs {
-		order[id] = s.n
-	}
 	a.mu.Unlock()
-	sort.SliceStable(out.Subscriptions, func(i, j int) bool {
-		return order[out.Subscriptions[i].SubID] < order[out.Subscriptions[j].SubID]
-	})
-	return nil, out, nil
-}
-
-func runState(e *event.Event, now time.Time) RunState {
-	return cleanRun(RunState{
-		Line: e.Line, RunID: e.RunID, Attempt: e.Attempt, Workflow: e.Workflow,
-		Action: e.Action, Conclusion: e.Conclusion, Status: e.Status, SHA: e.SHA,
-		UpdatedAt: e.UpdatedAt, Age: event.Age(now.Sub(e.UpdatedAt)), URL: e.URL,
-	})
-}
-
-// cleanRun applies the untrusted-text rule to a tool-result run state, as
-// push does for channel messages.
-func cleanRun(s RunState) RunState {
-	s.Line = event.Sanitize(s.Line, lineCap)
-	s.Workflow = event.Sanitize(s.Workflow, metaValueCap)
-	s.Action = event.Sanitize(s.Action, metaValueCap)
-	s.Status = event.Sanitize(s.Status, metaValueCap)
-	s.SHA = event.Sanitize(s.SHA, metaValueCap)
-	s.URL = event.Sanitize(s.URL, lineCap)
-	if s.Conclusion != nil {
-		c := event.Sanitize(*s.Conclusion, metaValueCap)
-		s.Conclusion = &c
+	for _, si := range subs {
+		out.Subscriptions = append(out.Subscriptions, ListSub{
+			SubID: si.ID, Repo: si.Repo, SHA: si.SHA, PR: si.PR, Workflow: si.Workflow,
+			ExpiresAt: si.ExpiresAt, Runs: si.Runs,
+		})
 	}
-	return s
+	return nil, out, nil
 }
