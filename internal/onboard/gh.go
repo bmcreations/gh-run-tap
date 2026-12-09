@@ -159,16 +159,32 @@ func firstLine(b []byte) string {
 	return event.Sanitize(s, MaxGitHubText)
 }
 
-// message is GitHub's error message from a reply body, sanitized, cut to
-// MaxGitHubText and with a smee URL redacted.
+// message is GitHub's error message from a reply body, followed by the
+// message of each errors[] entry (a 422 names the failed field there),
+// sanitized, cut to MaxGitHubText as a whole and with a smee URL redacted.
 func (r ghReply) message(publicURL string) string {
 	var v struct {
-		Message string `json:"message"`
+		Message string            `json:"message"`
+		Errors  []json.RawMessage `json:"errors"`
 	}
 	if json.Unmarshal(r.body, &v) != nil || v.Message == "" {
 		return "no message"
 	}
-	return event.Sanitize(redactURL(v.Message, publicURL), MaxGitHubText)
+	parts := []string{v.Message}
+	for _, raw := range v.Errors {
+		// An entry is an object with a message, or a bare string.
+		var e struct {
+			Message string `json:"message"`
+		}
+		var str string
+		switch {
+		case json.Unmarshal(raw, &e) == nil && e.Message != "":
+			parts = append(parts, e.Message)
+		case json.Unmarshal(raw, &str) == nil && str != "":
+			parts = append(parts, str)
+		}
+	}
+	return event.Sanitize(redactURL(strings.Join(parts, ": "), publicURL), MaxGitHubText)
 }
 
 // hook is the part of a GitHub hook setup reads.

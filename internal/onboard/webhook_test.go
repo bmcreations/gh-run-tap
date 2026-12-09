@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
@@ -364,6 +365,14 @@ func TestHookErrors(t *testing.T) {
 			h.sys.gh.status["POST repos/o/r/hooks"] = 422
 			h.sys.gh.msg["POST repos/o/r/hooks"] = "Validation Failed: \x1b[31mHook already exists " + strings.Repeat("x", 300)
 		}, want: []string{"HTTP 422", "Validation Failed: ", "Hook already exists"}, api: 2},
+		{name: "422 with errors", prepare: func(h *harness) {
+			h.sys.gh.status["POST repos/o/r/hooks"] = 422
+			h.sys.gh.msg["POST repos/o/r/hooks"] = "Validation Failed"
+			h.sys.gh.errs["POST repos/o/r/hooks"] = []any{
+				map[string]string{"resource": "Hook", "code": "custom", "message": "Hook already exists on this repository"},
+				"config.url is \u202einvalid " + strings.Repeat("x", 300),
+			}
+		}, want: []string{"(HTTP 422): Validation Failed: Hook already exists on this repository: config.url is invalid x"}, api: 2},
 		{name: "not logged in", prepare: func(h *harness) { h.sys.gh.authFail = true }, want: []string{"gh auth login --hostname github.com"}},
 		{name: "gh missing", prepare: func(h *harness) { h.noGH = true }, want: []string{"gh is not on PATH"}},
 	} {
@@ -778,6 +787,22 @@ func TestHookPromptSignal(t *testing.T) {
 				t.Errorf("state changed: %+v", after)
 			}
 		})
+	}
+}
+
+// A message from GitHub keeps its errors[] text and stays within
+// MaxGitHubText runes as a whole.
+func TestGHMessage(t *testing.T) {
+	body := `{"message":"Validation Failed","errors":[{"resource":"Hook","code":"custom","message":"Hook already exists"},"` + strings.Repeat("y", 300) + `",{"code":"missing"}]}`
+	got := ghReply{status: 422, body: []byte(body)}.message("")
+	if !strings.HasPrefix(got, "Validation Failed: Hook already exists: yyy") {
+		t.Errorf("message = %q", got)
+	}
+	if n := utf8.RuneCountInString(got); n != MaxGitHubText {
+		t.Errorf("message is %d runes, want %d", n, MaxGitHubText)
+	}
+	if got := (ghReply{status: 404, body: []byte(`{"message":"Not Found"}`)}).message(""); got != "Not Found" {
+		t.Errorf("message = %q", got)
 	}
 }
 

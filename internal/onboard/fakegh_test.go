@@ -44,9 +44,11 @@ type fakeGH struct {
 
 	authFail bool
 	// status forces a reply status for a method and path prefix, such as
-	// "POST repos/a/b/hooks". The body is {"message": msg[key]}.
+	// "POST repos/a/b/hooks". The body is {"message": msg[key]}, plus
+	// "errors": errs[key] when that is set.
 	status map[string]int
 	msg    map[string]string
+	errs   map[string][]any
 	// dropPings keeps pings from reaching the daemon.
 	dropPings bool
 	// pingHost overrides the Host header of a ping.
@@ -58,7 +60,7 @@ type fakeGH struct {
 }
 
 func newFakeGH(f *fakeSys) *fakeGH {
-	return &fakeGH{f: f, hooks: map[string][]*fakeHook{}, nextID: 1000, status: map[string]int{}, msg: map[string]string{}, pingDelay: 10 * time.Millisecond}
+	return &fakeGH{f: f, hooks: map[string][]*fakeHook{}, nextID: 1000, status: map[string]int{}, msg: map[string]string{}, errs: map[string][]any{}, pingDelay: 10 * time.Millisecond}
 }
 
 // add puts a hook on target and returns it.
@@ -128,7 +130,11 @@ func (g *fakeGH) reply(c sysexec.Cmd) sysexec.Result {
 	}
 	for k, st := range g.status {
 		if strings.HasPrefix(method+" "+path, k) {
-			return include(st, map[string]string{"message": g.msg[k], "documentation_url": "https://docs.github.com/rest"})
+			body := map[string]any{"message": g.msg[k], "documentation_url": "https://docs.github.com/rest"}
+			if e, ok := g.errs[k]; ok {
+				body["errors"] = e
+			}
+			return include(st, body)
 		}
 	}
 	u, err := url.Parse(path)
