@@ -33,7 +33,7 @@ ingress:
   - service: http_status:404
 ```
 
-`path` is a regular expression, so the anchors keep `/webhook2` or `/webhook/x` from matching. The last rule is the catch-all that cloudflared requires, and it answers every other path with 404 before it reaches the machine. cloudflared forwards the path unchanged, so the daemon sees `/webhook`.
+`path` is a regular expression, so the anchors keep `/webhook2` or `/webhook/x` from matching. The last rule is the catch-all that cloudflared requires, and cloudflared answers every other path with 404 itself, so only `/webhook` reaches the daemon. cloudflared forwards the path unchanged, so the daemon sees `/webhook`.
 
 Run it, naming the config file:
 

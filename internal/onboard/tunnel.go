@@ -307,7 +307,7 @@ func funnelURL(host string) string { return "https://" + host + WebhookPath }
 // public URL S3 records. It returns ExitUsage when --public-url names
 // another URL. A failed probe fails S5, which skips S6.
 func (s *setupRun) tunnelPreflight(ctx context.Context) int {
-	if s.o.startTunnel == "" && s.interactive() && s.o.publicURL == "" && s.st.Tunnel.Kind == "" {
+	if s.o.startTunnel == "" && s.interactive() && s.o.publicURL == "" && s.st.PublicURL == "" && s.st.Tunnel.Kind == "" {
 		if _, err := tailscalePath(s.e); err == nil {
 			yes := s.ask.ask(fmt.Sprintf("Publish %s on this machine's tailnet name with Tailscale Funnel? Anyone on the internet can then reach that path.", WebhookPath), false)
 			if ctx.Err() != nil {

@@ -471,7 +471,7 @@ Staying on the deprecated `brews:` key is part of A. loupe's reason for it (a ca
 - **C) `setup` writes every harness directory it detects.** Cost: writes into four tools' private directories, each with its own layout to track.
 - **D) Point to `npx skills add`.** Cost: a third-party installer with unverified flags, and a Node requirement.
 
-**11.8 Which tunnels `setup` may start** (blocks PR 6 only) **Decided (defaults).**
+**11.8 Which tunnels `setup` may start** (blocks PR 6 only) **Decided (defaults).** PR 6 builds A on a fake `tailscale`; M5 on a real node is still required before it merges.
 
 - **A) Tailscale Funnel only, after confirmation, and only once M5 has passed; the others are print-only (default).** Funnel is one command and persists with `--bg`. Cost: `setup` publishes a port, and the PR waits on a live test.
 - **B) None. Print every command.** Cost: the person runs the tunnel and keeps it alive across reboots.
@@ -498,7 +498,7 @@ Six PRs. PRs 1 to 4 start from `main` and do not need PR #4. PR 5 does.
 | 3. `setup` local steps, `uninstall` | S1, S2, S4, S9; unit rendering; `serve --log-file`; the state file; D5; `uninstall` without hooks | PR 2; choices 11.1, 11.3, 11.10 | B2, B3, B5 to B10, B13, B17 (log rotation), M1 to M3 |
 | 4. Tunnel guidance and webhook | S3, S6, S7; `last_ping_hook_id`; D8 and D10; `uninstall --hooks` | PR 3; choice 11.9 | B11, B12, B17 (`last_ping_hook_id`), M4 |
 | 5. Skill | `SKILL.md`, `embed.go`, S8, D9, the socket-missing error text, README | **PR #4 merged**; PR 3; choices 11.6, 11.7 | B14, M7 |
-| 6. Tunnel start | S5 for Tailscale Funnel | PR 4; M5 passed; choice 11.8 | B7, M5 |
+| 6. Tunnel start | S5 for Tailscale Funnel; `uninstall --tunnel`; the D8 Funnel warning; `docs/tunnels.md` | PR 4; M5 passed before merge; choice 11.8 | B5, B6, B7, M5 |
 
 M8 runs once PRs 1 to 5 have merged and a tag exists.
 

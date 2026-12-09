@@ -210,6 +210,7 @@ func TestFunnelRefusesTakenPort(t *testing.T) {
 		}},
 		{"ours without funnel", func(ts *fakeTS) { ts.serveOurs(DefaultPort, false) }},
 		{"foreground", func(ts *fakeTS) { ts.foreground = true }},
+		{"funnel on another host", func(ts *fakeTS) { ts.funnel["other.example-tailnet.ts.net:443"] = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, "linux")
@@ -450,6 +451,28 @@ func TestFunnelNeedsConsent(t *testing.T) {
 		}
 		if got := h.tsMutating(); !reflect.DeepEqual(got, []string{tsEnable}) {
 			t.Errorf("mutating = %q", got)
+		}
+	})
+	t.Run("saved URL", func(t *testing.T) {
+		// A rerun with a URL from another tunnel does not offer to replace it.
+		h := newHarness(t, "linux")
+		if code := h.setup("--non-interactive", "--public-url", "https://hooks.example.com/webhook"); code != ExitOK {
+			t.Fatalf("first run: exit %d", code)
+		}
+		h.withTailscale()
+		h.sys.reset()
+		h.interactive("", "y")
+		if code := h.setup(); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stdout)
+		}
+		if got := h.tsCalls(); len(got) != 0 {
+			t.Errorf("tailscale calls: %q", got)
+		}
+		if strings.Contains(h.stderr.String(), "Tailscale Funnel?") {
+			t.Errorf("asked about Funnel:\n%s", h.stderr)
+		}
+		if h.state().PublicURL != "https://hooks.example.com/webhook" {
+			t.Errorf("public URL = %q", h.state().PublicURL)
 		}
 	})
 	t.Run("not on PATH", func(t *testing.T) {
