@@ -318,7 +318,7 @@ func TestListAndStatus(t *testing.T) {
 	if st["type"] != "status" || status["rejections"].(map[string]any)["signature"] != float64(1) {
 		t.Fatalf("status = %v", st)
 	}
-	for _, k := range []string{"started_at", "last_delivery_at", "last_ping_at", "connections", "subscriptions", "cached_runs"} {
+	for _, k := range []string{"started_at", "last_delivery_at", "last_ping_at", "last_ping_hook_id", "connections", "subscriptions", "cached_runs"} {
 		if _, ok := status[k]; !ok {
 			t.Errorf("status lacks %s", k)
 		}

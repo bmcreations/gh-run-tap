@@ -49,6 +49,7 @@ type req struct {
 	method, path, host, event, guid, sig string
 	origin                               *string
 	body                                 []byte
+	headers                              map[string]string
 }
 
 func (r req) do(t *testing.T, h http.Handler) int {
@@ -78,6 +79,9 @@ func (r req) do(t *testing.T, h http.Handler) int {
 	hr.Header.Set("X-Hub-Signature-256", r.sig)
 	if r.origin != nil {
 		hr.Header.Set("Origin", *r.origin)
+	}
+	for k, v := range r.headers {
+		hr.Header.Set(k, v)
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, hr)
@@ -226,6 +230,38 @@ func TestPing(t *testing.T) {
 	h2 := receiver.NewHandler(testkit.Secret, []string{host}, hb2, testkit.Logger())
 	if code := (req{event: "ping", body: body, sig: "sha256=00"}).do(t, h2); code != 401 || hb2.Status().LastPingAt != nil {
 		t.Fatalf("unsigned ping: %d, %v", code, hb2.Status().LastPingAt)
+	}
+}
+
+// B17: last_ping_hook_id is the hook_id of the body of a signed ping. An
+// unsigned ping leaves it alone, and a signed ping without a hook_id
+// clears it, so a new last_ping_at never pairs with an old id.
+func TestPingHookID(t *testing.T) {
+	h, hb, _ := setup(t)
+	if hb.Status().LastPingHookID != nil {
+		t.Fatal("last_ping_hook_id set before any ping")
+	}
+	signed := []byte(`{"zen":"Design for failure.","hook_id":4242,"hook":{"id":4242}}`)
+	if code := (req{event: "ping", body: signed}).do(t, h); code != http.StatusOK {
+		t.Fatalf("ping: %d", code)
+	}
+	if id := hb.Status().LastPingHookID; id == nil || *id != 4242 {
+		t.Fatalf("last_ping_hook_id = %v, want 4242", id)
+	}
+	// An unsigned ping naming another hook changes nothing, and neither
+	// does the X-GitHub-Hook-ID header, which the HMAC does not cover.
+	forged := []byte(`{"hook_id":7}`)
+	if code := (req{event: "ping", body: forged, sig: "sha256=00"}).do(t, h); code != 401 {
+		t.Fatalf("unsigned ping: %d", code)
+	}
+	if id := hb.Status().LastPingHookID; id == nil || *id != 4242 {
+		t.Fatalf("after an unsigned ping last_ping_hook_id = %v, want 4242", id)
+	}
+	if code := (req{event: "ping", body: []byte(`{"zen":"x"}`), headers: map[string]string{"X-GitHub-Hook-ID": "7"}}).do(t, h); code != http.StatusOK {
+		t.Fatalf("ping without hook_id: %d", code)
+	}
+	if id := hb.Status().LastPingHookID; id != nil {
+		t.Fatalf("a signed ping without hook_id left last_ping_hook_id = %d", *id)
 	}
 }
 

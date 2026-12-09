@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -17,7 +18,8 @@ import (
 // section 8). It matches secret.EnvVar; sysexec does not import secret.
 const SecretEnv = "GH_RUN_TAP_SECRET"
 
-// WaitDelay is how long Run waits for a killed child's pipes to close.
+// WaitDelay is the grace a child gets between SIGTERM and SIGKILL once its
+// context ends, and then how long Run waits for its pipes to close.
 const WaitDelay = 2 * time.Second
 
 // Cmd is one program run: an absolute path, its arguments, the bytes for
@@ -45,12 +47,14 @@ type Runner interface {
 }
 
 // Exec runs programs with os/exec, with no shell. The context bounds the
-// run: when it ends the child is killed, and Run returns ctx.Err().
+// run: when it ends the child gets SIGTERM, then SIGKILL after WaitDelay,
+// and Run returns ctx.Err().
 type Exec struct{}
 
 // Run implements Runner.
 func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	cmd := exec.CommandContext(ctx, c.Path, c.Args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = WaitDelay
 	env := c.Env
 	if env == nil {

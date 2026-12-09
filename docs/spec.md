@@ -19,8 +19,8 @@ It extends three existing mechanisms and replaces none of them:
 Non-goals:
 
 - Detecting a stuck run. A webhook reports transitions, so a run that never leaves `queued` sends nothing further (section 3.5).
-- Calling the GitHub API. The Slice 1 daemon makes no outbound request.
-- Creating the webhook or running the tunnel. Recipes document both (section 7).
+- Calling the GitHub API from the daemon. The daemon makes no outbound request. `gh-run-tap setup` creates the webhook and `doctor --remote` reads it, both through `gh` (slice 3 spec, section 4.6).
+- Running the tunnel. `setup` prints how to start one and records its URL; the recipes document the rest (section 7).
 - GitHub Enterprise Server, check runs, and any event other than `workflow_run` and `ping`.
 
 ## 2. Architecture
@@ -139,7 +139,7 @@ GitHub sends nothing between `requested` and `in_progress`. A subscriber to a st
 4. Any `Origin` header: 403, even with a valid signature.
 5. Body read through a limited reader: 413 past the cap, whatever `Content-Length` claims.
 6. Missing or wrong `X-Hub-Signature-256`: 401. The compare uses the runtime's constant-time primitive.
-7. `X-GitHub-Event: ping`: 200, record `last_ping_at`, deliver nothing. `workflow_run`: normalize, fan out, 202. Any other event: 204 and a counter. A verified body that is not JSON: 400.
+7. `X-GitHub-Event: ping`: 200, record `last_ping_at` and the body's `hook_id` as `last_ping_hook_id`, deliver nothing. `workflow_run`: normalize, fan out, 202. Any other event: 204 and a counter. A verified body that is not JSON: 400.
 
 Every rejection increments a counter that `list` and `status` report. A cap set too low then shows up as a number, since GitHub does not redeliver on its own.
 
@@ -187,7 +187,7 @@ A plugin install shows `source="plugin:gh-run-tap:gh-run-tap"`.
 |---|---|---|
 | `subscribe` | `repo` string, required. Exactly one of `sha` string, `pr` integer ≥ 1, `workflow` string. `ttl_minutes` integer, optional | `sub_id`, `expires_at`, `canary_id` or `canary: "already sent"`, the replayed states, and the PR note of section 3.3 |
 | `unsubscribe` | `sub_id` string, required | `removed` boolean |
-| `list` | none | Receiver status (`started_at`, `last_delivery_at`, `last_ping_at`, rejection counters), `canary_sent_at`, and each subscription with its key, expiry and last known run states |
+| `list` | none | Receiver status (`started_at`, `last_delivery_at`, `last_ping_at`, `last_ping_hook_id`, rejection counters), `canary_sent_at`, and each subscription with its key, expiry and last known run states |
 
 `list` is the pull path. It answers from the daemon's cache with no GitHub call, so a session whose channel is not registered can still read run state.
 

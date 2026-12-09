@@ -46,21 +46,21 @@ type Report struct {
 }
 
 type doctorOpts struct {
-	json   bool
-	socket string
+	json, remote bool
+	socket       string
 }
 
 // Doctor runs gh-run-tap doctor with args (slice 3 spec section 5.1). It
 // is read-only and exits 0 unless a check failed. This build runs D1 to
-// D7; D8 to D10 arrive with the steps they inspect.
+// D8, and D10 with --remote; D9 arrives with the skill.
 func Doctor(ctx context.Context, e *Env, args []string) int {
 	var o doctorOpts
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(e.Stderr)
 	fs.BoolVar(&o.json, "json", false, "print the report as JSON")
 	fs.StringVar(&o.socket, "socket", "", "daemon socket path (default: the one setup recorded, else ~/.gh-run-tap/tap.sock)")
-	fs.Bool("remote", false, "also check recorded webhooks on GitHub ("+notBuilt+")")
-	if code := parseFlags(fs, args, map[string]bool{"remote": true}, e.Stderr); code >= 0 {
+	fs.BoolVar(&o.remote, "remote", false, "also check recorded webhooks on GitHub")
+	if code := parseFlags(fs, args, nil, e.Stderr); code >= 0 {
 		return code
 	}
 	if o.socket != "" && !filepath.IsAbs(o.socket) {
@@ -112,6 +112,10 @@ func runDoctor(ctx context.Context, e *Env, o doctorOpts) Report {
 		d.stateNote(d.service(ctx)),
 		d6,
 		d.receiver(status),
+		d.publicURL(),
+	}
+	if o.remote {
+		checks = append(checks, d.hooks(ctx))
 	}
 	rep := Report{OK: true, Checks: checks}
 	for _, c := range checks {

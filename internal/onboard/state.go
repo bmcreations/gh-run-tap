@@ -67,7 +67,8 @@ type TunnelState struct {
 	StartedBySetup bool   `json:"started_by_setup"`
 }
 
-// HookState records one webhook. Nothing writes it yet.
+// HookState records one webhook setup created or adopted. Created is
+// true only for a hook setup made, the only kind uninstall --hooks deletes.
 type HookState struct {
 	Scope   string `json:"scope"`
 	Target  string `json:"target"`

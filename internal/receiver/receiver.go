@@ -120,7 +120,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch name := r.Header.Get("X-GitHub-Event"); name {
 	case "ping":
-		h.hub.RecordPing()
+		h.hub.RecordPing(pingHookID(body))
 		h.log.Info("delivery", "guid", guid, "event", "ping", "verdict", "ping")
 		respond(w, http.StatusOK)
 	case "workflow_run":
@@ -140,6 +140,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.log.Info("delivery", "guid", guid, "event", "other", "verdict", "ignored")
 		respond(w, http.StatusNoContent)
 	}
+}
+
+// pingHookID reads hook_id from a verified ping body. The body is covered
+// by the HMAC; the X-GitHub-Hook-ID header is not, so the header is never
+// used. A missing or non-positive id is 0.
+func pingHookID(body []byte) int64 {
+	var p struct {
+		HookID int64 `json:"hook_id"`
+	}
+	if json.Unmarshal(body, &p) != nil || p.HookID < 0 {
+		return 0
+	}
+	return p.HookID
 }
 
 func validGUID(s string) bool {

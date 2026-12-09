@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +29,11 @@ func TestMain(m *testing.M) {
 		os.Stderr.WriteString(strings.Join(os.Environ(), "\n"))
 		os.Exit(7)
 	case "sleep":
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	case "stubborn":
+		// Ignore SIGTERM, so only the SIGKILL after the grace ends it.
+		signal.Ignore(syscall.SIGTERM)
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
@@ -99,6 +106,24 @@ func TestRunKillsAtDeadline(t *testing.T) {
 	}
 	if d := time.Since(start); d > 200*time.Millisecond+sysexec.WaitDelay+time.Second {
 		t.Fatalf("Run took %v after the deadline", d)
+	}
+}
+
+// A child that ignores SIGTERM is killed once the grace runs out.
+func TestRunKillsAfterGrace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := sysexec.Exec{}.Run(ctx, sysexec.Cmd{Path: self(t), Env: []string{childEnv + "=stubborn"}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run err = %v; want DeadlineExceeded", err)
+	}
+	d := time.Since(start)
+	if d < time.Second+sysexec.WaitDelay-200*time.Millisecond {
+		t.Fatalf("Run returned after %v, before the SIGTERM grace ran out", d)
+	}
+	if d > time.Second+sysexec.WaitDelay+3*time.Second {
+		t.Fatalf("Run took %v; the child was not killed after the grace", d)
 	}
 }
 
