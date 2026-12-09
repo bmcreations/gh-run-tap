@@ -924,6 +924,21 @@ func TestFunnelMove(t *testing.T) {
 			t.Errorf("handlers = %v", ts.web)
 		}
 	})
+	t.Run("no-service keeps a recorded daemon's Funnel", func(t *testing.T) {
+		h, ts := funneled(t)
+		if code := h.setup("--non-interactive", "--no-service", "--start-tunnel", "tailscale", "--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		if got := h.tsMutating(); len(got) != 0 {
+			t.Errorf("mutating = %q", got)
+		}
+		if !strings.Contains(h.stdout.String(), "the service is not on port 19000") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		if ts.web[tsHost+":443"]["/webhook"] != funnelTarget(DefaultPort) {
+			t.Errorf("handlers = %v", ts.web)
+		}
+	})
 	for _, tc := range []struct {
 		name string
 		run  func(h *harness) int

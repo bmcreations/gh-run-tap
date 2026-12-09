@@ -488,7 +488,9 @@ func (s *setupRun) tunnelMoveStep(ctx context.Context) int {
 		s.plan("tunnel: would run %s, moving the Funnel from %s", describe(enable), p.from)
 		return ExitOK
 	}
-	if !s.o.noService && (s.st.Service == nil || s.st.Service.Port != s.o.port) {
+	// A recorded daemon on another port keeps its Funnel, even with --no-service.
+	svc := s.st.Service
+	if (svc != nil && svc.Port != s.o.port) || (svc == nil && !s.o.noService) {
 		s.note("tunnel: left the Funnel proxying to %s: the service is not on port %d", p.from, s.o.port)
 		return ExitOK
 	}
