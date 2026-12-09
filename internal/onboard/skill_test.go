@@ -195,7 +195,7 @@ func TestSetupSkillOverwrite(t *testing.T) {
 		if b, _ := os.ReadFile(target); !bytes.Equal(b, old) {
 			t.Error("wrote through the symlink")
 		}
-		if !strings.Contains(h.stdout.String(), "skill: left") {
+		if !strings.Contains(h.stdout.String(), "skill: cannot use ~/.agents/skills/gh-run-tap/SKILL.md: ") {
 			t.Errorf("symlink not reported:\n%s", h.stdout)
 		}
 	})
@@ -293,7 +293,29 @@ func TestDoctorSkill(t *testing.T) {
 			t.Fatalf("exit %d\n%s", code, h.stderr)
 		}
 		os.Remove(h.skillFile())
-		wantStatus(t, h.report(), "D9", StatusWarn, "recorded but gone")
+		r := h.report()
+		wantStatus(t, r, "D9", StatusWarn, "recorded but gone")
+		if c := check(t, r, "D9"); !strings.Contains(c.Fix, "setup --skill") {
+			t.Errorf("fix = %q", c.Fix)
+		}
+	})
+	// The fix for the plugin copy does not replace the one for the copy
+	// that is gone.
+	t.Run("recorded but gone, plugin differs", func(t *testing.T) {
+		h := configured(t, "linux")
+		if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stderr)
+		}
+		os.Remove(h.skillFile())
+		pluginCopy(t, h, []byte("older plugin\n"))
+		r := h.report()
+		wantStatus(t, r, "D9", StatusWarn, "recorded but gone")
+		c := check(t, r, "D9")
+		for _, want := range []string{"update whichever is older", "run gh-run-tap setup --skill to write it again"} {
+			if !strings.Contains(c.Fix, want) {
+				t.Errorf("fix = %q, want it to contain %q", c.Fix, want)
+			}
+		}
 	})
 	t.Run("plugin copy", func(t *testing.T) {
 		h := configured(t, "linux")
@@ -490,7 +512,7 @@ func TestSetupSkillUnusable(t *testing.T) {
 		}
 		wantSkill(t, h.skillFile())
 		out := h.stdout.String()
-		if !strings.Contains(out, "skill: left ~/agent/skills/gh-run-tap/SKILL.md") {
+		if !strings.Contains(out, "skill: cannot use ~/agent/skills/gh-run-tap/SKILL.md: ") {
 			t.Errorf("unusable target not reported:\n%s", out)
 		}
 		if !strings.Contains(out, "D9") {
@@ -505,7 +527,7 @@ func TestSetupSkillUnusable(t *testing.T) {
 		if code := h.setup(); code != ExitFailed {
 			t.Fatalf("exit %d, want %d\n%s", code, ExitFailed, h.stdout)
 		}
-		if !strings.Contains(h.stdout.String(), "skill: left") {
+		if !strings.Contains(h.stdout.String(), "skill: cannot use ~/.agents/skills/gh-run-tap/SKILL.md: ") {
 			t.Errorf("unusable target not reported:\n%s", h.stdout)
 		}
 	})
@@ -514,8 +536,13 @@ func TestSetupSkillUnusable(t *testing.T) {
 		if code := h.setup("--non-interactive"); code != ExitOK {
 			t.Fatalf("exit %d\n%s", code, h.stdout)
 		}
-		if !strings.Contains(h.stdout.String(), "skill: left") {
-			t.Errorf("unusable target not reported:\n%s", h.stdout)
+		out := h.stdout.String()
+		if !strings.Contains(out, "skill: left ~/.agents/skills/gh-run-tap/SKILL.md: ") {
+			t.Errorf("unusable target not reported:\n%s", out)
+		}
+		// Exit 0, so no failure line.
+		if strings.Contains(out, "skill: cannot use") {
+			t.Errorf("reported a failure on exit 0:\n%s", out)
 		}
 	})
 }

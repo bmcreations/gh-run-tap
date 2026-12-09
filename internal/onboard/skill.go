@@ -143,9 +143,11 @@ func (s *setupRun) skillStep(ctx context.Context) {
 		case skillForeign:
 			s.note("skill: left %s: setup did not write it", s.e.tilde(t.path))
 		case skillUnusable:
-			s.note("skill: left %s: %v", s.e.tilde(t.path), t.err)
 			if asked || s.interactive() {
+				s.note("skill: cannot use %s: %v", s.e.tilde(t.path), t.err)
 				s.skillFailed = true
+			} else {
+				s.note("skill: left %s: %v", s.e.tilde(t.path), t.err)
 			}
 		case skillWrite, skillUpdate:
 			done := "installed"
@@ -304,7 +306,8 @@ func (d *doctor) skill() Check {
 	case pluginDiffers:
 		fixes = append(fixes, "the plugin and this binary are from different versions; update whichever is older")
 	}
-	if len(gone) > 0 && len(fixes) == 0 {
+	// The no-copy fix above already names setup --skill.
+	if len(gone) > 0 && (len(match) > 0 || len(differ) > 0) {
 		fixes = append(fixes, "run gh-run-tap setup --skill to write it again")
 	}
 	c.Detail = strings.Join(parts, "; ")
