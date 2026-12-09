@@ -225,6 +225,55 @@ func TestFileWrite(t *testing.T) {
 		}
 		assertOnly(t, filepath.Dir(f.Path), "secret")
 	})
+	// A filesystem without hard links: Write creates the path itself, still
+	// never replacing a file that appeared in the meantime.
+	noLinks := func(t *testing.T, before func(newname string)) {
+		t.Cleanup(secret.SetLink(func(_, newname string) error {
+			before(newname)
+			return &os.LinkError{Op: "link", New: newname, Err: syscall.ENOTSUP}
+		}))
+	}
+	t.Run("without hard links", func(t *testing.T) {
+		noLinks(t, func(string) {})
+		dir := filepath.Join(t.TempDir(), ".gh-run-tap")
+		f := secret.File{Path: filepath.Join(dir, "secret"), UID: os.Getuid()}
+		if err := f.Write(value); err != nil {
+			t.Fatal(err)
+		}
+		assertMode(t, f.Path, 0o600)
+		if got, err := f.Lookup(); err != nil || got != value {
+			t.Fatalf("read back = %q, %v", got, err)
+		}
+		assertOnly(t, dir, "secret")
+	})
+	t.Run("without hard links never replaces", func(t *testing.T) {
+		const other = "written-by-someone-else-meanwhile-0123\n"
+		noLinks(t, func(p string) {
+			if err := os.WriteFile(p, []byte(other), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		dir := filepath.Join(t.TempDir(), ".gh-run-tap")
+		f := secret.File{Path: filepath.Join(dir, "secret"), UID: os.Getuid()}
+		if err := f.Write(value); !errors.Is(err, secret.ErrExists) {
+			t.Fatalf("Write err = %v; want ErrExists", err)
+		}
+		if b, _ := os.ReadFile(f.Path); string(b) != other {
+			t.Fatalf("file changed to %q", b)
+		}
+		assertOnly(t, dir, "secret")
+	})
+	t.Run("link error leaves nothing", func(t *testing.T) {
+		t.Cleanup(secret.SetLink(func(_, newname string) error {
+			return &os.LinkError{Op: "link", New: newname, Err: syscall.EIO}
+		}))
+		dir := filepath.Join(t.TempDir(), ".gh-run-tap")
+		f := secret.File{Path: filepath.Join(dir, "secret"), UID: os.Getuid()}
+		if err := f.Write(value); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Write err = %v; want EIO", err)
+		}
+		assertOnly(t, dir)
+	})
 	t.Run("never replaces a symlink", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), ".gh-run-tap")
 		if err := os.Mkdir(dir, 0o700); err != nil {

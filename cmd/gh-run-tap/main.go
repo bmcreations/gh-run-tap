@@ -126,12 +126,17 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 		*sock = p
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fail(err)
+	// The file is the last source, so HOME matters only when the
+	// environment and the Keychain hold no secret. Without HOME there is no
+	// file to read.
+	fileLookup := func() (string, error) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", secret.ErrNotFound
+		}
+		return secret.File{Path: secret.DefaultFile(home), UID: os.Getuid()}.Lookup()
 	}
-	file := secret.File{Path: secret.DefaultFile(home), UID: os.Getuid()}
-	s, err := secret.Load(getenv, keychain, file.Lookup)
+	s, err := secret.Load(getenv, keychain, fileLookup)
 	if err != nil {
 		return fail(err)
 	}

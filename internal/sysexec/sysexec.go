@@ -22,7 +22,7 @@ const WaitDelay = 2 * time.Second
 
 // Cmd is one program run: an absolute path, its arguments, the bytes for
 // its stdin, and its environment. A nil Env means this process's
-// environment minus SecretEnv.
+// environment. Either way the child never gets SecretEnv.
 type Cmd struct {
 	Path  string
 	Args  []string
@@ -52,10 +52,11 @@ type Exec struct{}
 func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	cmd := exec.CommandContext(ctx, c.Path, c.Args...)
 	cmd.WaitDelay = WaitDelay
-	cmd.Env = c.Env
-	if cmd.Env == nil {
-		cmd.Env = Environ(os.Environ())
+	env := c.Env
+	if env == nil {
+		env = os.Environ()
 	}
+	cmd.Env = Environ(env)
 	if c.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(c.Stdin)
 	}

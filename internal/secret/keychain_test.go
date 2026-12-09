@@ -251,10 +251,12 @@ func TestKeychainWrite(t *testing.T) {
 		}
 	})
 	for name, v := range map[string]string{
-		"space":   strings.Repeat("a", 20) + " " + strings.Repeat("b", 20),
-		"quote":   strings.Repeat("a", 40) + `"`,
-		"newline": strings.Repeat("a", 40) + "\nadd-generic-password",
-		"short":   "abc",
+		"space":        strings.Repeat("a", 20) + " " + strings.Repeat("b", 20),
+		"quote":        strings.Repeat("a", 40) + `"`,
+		"newline":      strings.Repeat("a", 40) + "\nadd-generic-password",
+		"short":        "abc",
+		"too long":     strings.Repeat("a", secret.MaxKeychainLen+1),
+		"leading dash": "-" + strings.Repeat("a", 40),
 	} {
 		t.Run("refuses "+name, func(t *testing.T) {
 			f := &fakeSecurity{}

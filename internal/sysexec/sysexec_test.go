@@ -72,6 +72,23 @@ func TestRunDropsSecretFromInheritedEnv(t *testing.T) {
 	}
 }
 
+// A caller-supplied environment loses the secret variable too.
+func TestRunDropsSecretFromCallerEnv(t *testing.T) {
+	res, err := sysexec.Exec{}.Run(context.Background(), sysexec.Cmd{
+		Path: self(t),
+		Env:  []string{childEnv + "=echo", sysexec.SecretEnv + "=not-a-real-secret-but-must-not-pass"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(res.Stderr), sysexec.SecretEnv) {
+		t.Fatal("child environment holds " + sysexec.SecretEnv)
+	}
+	if !strings.Contains(string(res.Stderr), childEnv+"=echo") {
+		t.Fatal("child did not get the rest of the environment")
+	}
+}
+
 func TestRunKillsAtDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()

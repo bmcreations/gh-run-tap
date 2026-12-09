@@ -88,6 +88,21 @@ func TestServeStopsOnSignal(t *testing.T) {
 	serveUntilSignal(t, cmd, out, sock)
 }
 
+// serve with the secret in the environment needs no HOME: it reads the
+// secret file only when the environment and the Keychain have none.
+func TestServeWithoutHome(t *testing.T) {
+	sock := filepath.Join(testkit.SocketDir(t), "tap.sock")
+	cmd, out := command(t, testkit.Secret, "serve", "--port", "0", "--socket", sock)
+	env := cmd.Env[:0]
+	for _, kv := range cmd.Env {
+		if !strings.HasPrefix(kv, "HOME=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = env
+	serveUntilSignal(t, cmd, out, sock)
+}
+
 // serveUntilSignal starts cmd, waits for sock, sends SIGTERM, and checks
 // that serve exits 0 and removes the socket.
 func serveUntilSignal(t *testing.T, cmd *exec.Cmd, out *bytes.Buffer, sock string) {

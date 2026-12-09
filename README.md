@@ -31,7 +31,7 @@ security add-generic-password -s gh-run-tap -a webhook-secret -w   # prompts for
 gh-run-tap serve [--port 18470] [--allow-host <tunnel hostname>] [--socket ~/.gh-run-tap/tap.sock] [--log-file ~/.gh-run-tap/serve.log]
 ```
 
-With `--log-file`, `serve` writes its log to that file at mode 0600 instead of stderr, including the error when it cannot start. When the file would grow past 5 MiB it is renamed to `<path>.1`, replacing the previous one, so the log never takes more than about 10 MiB. A Go runtime crash goes to `serve.crash.log` beside it, which is emptied on start once it is over 1 MiB.
+With `--log-file`, `serve` writes its log to that file at mode 0600 instead of stderr, including the error when it cannot start. When the file would grow past 5 MiB it is renamed to `<path>.1`, replacing the previous one, so the log never takes more than about 10 MiB. A Go runtime crash goes to a file beside it: `<path>` with its `.log` suffix replaced by `.crash.log` (`serve.log` gives `serve.crash.log`), or `<path>.crash` when it has no `.log` suffix. That file is emptied on start once it is over 1 MiB.
 
 The receiver listens on `127.0.0.1:18470` at `/webhook` and accepts only `127.0.0.1:<port>` and `localhost:<port>` as `Host` unless `--allow-host` adds one. The socket is `~/.gh-run-tap/tap.sock`, mode 0600 in a 0700 directory. The daemon refuses to start if that directory already exists with group or other permissions, and an flock on `tap.sock.lock` keeps a second daemon off the same socket.
 

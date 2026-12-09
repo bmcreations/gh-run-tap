@@ -93,6 +93,11 @@ func (f File) Lookup() (string, error) {
 // 0600 and synced, then hard-linked to the path. link(2) fails when the
 // path exists, so the file appears whole or not at all, and a secret is
 // never overwritten, which a rename would do.
+//
+// On a filesystem without hard links, Write creates the path itself with
+// O_CREAT|O_EXCL at 0600 (spec section 4.3). That still never overwrites,
+// but a crash mid-write can leave a partial file, which Lookup then
+// returns or refuses.
 func (f File) Write(value string) error {
 	if err := checkStorable(value); err != nil {
 		return err
@@ -111,11 +116,54 @@ func (f File) Write(value string) error {
 		return err
 	}
 	tmp := f.Path + ".tmp-" + hex.EncodeToString(suffix[:])
-	fd, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err := createSynced(tmp, value); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	err := link(tmp, f.Path)
+	// The temporary name goes before anything else can fail. A crash
+	// between createSynced and here leaves a 0600 secret.tmp-* file beside
+	// the secret; nothing removes it later.
+	os.Remove(tmp)
+	if noHardLinks(err) {
+		err = createSynced(f.Path, value)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return ErrExists
+	}
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// link is os.Link; tests replace it to act as a filesystem without hard
+// links.
+var link = os.Link
+
+// noHardLinks reports whether err is link(2) refusing because the
+// filesystem does not support hard links.
+func noHardLinks(err error) bool {
+	for _, e := range []error{syscall.EPERM, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.EXDEV, syscall.ENOSYS} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// createSynced creates path with O_CREAT|O_EXCL at 0600, writes value and
+// a newline, and syncs it. It removes the path when anything after the
+// create fails, since the create made it.
+func createSynced(path, value string) error {
+	fd, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
 	err = fd.Chmod(0o600)
 	if err == nil {
 		_, err = fd.WriteString(value + "\n")
@@ -127,17 +175,7 @@ func (f File) Write(value string) error {
 		err = cerr
 	}
 	if err != nil {
-		return err
+		os.Remove(path)
 	}
-	if err := os.Link(tmp, f.Path); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return ErrExists
-		}
-		return err
-	}
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
-	}
-	return nil
+	return err
 }

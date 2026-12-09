@@ -23,6 +23,9 @@ const exitNotFound = 44
 
 // keychainValue is what Write puts on the security -i command line: no
 // whitespace, quote or backslash that its parser would read.
+// MaxKeychainLen caps the value Write passes to security -i.
+const MaxKeychainLen = 256
+
 var keychainValue = regexp.MustCompile(`^[A-Za-z0-9._~+/=-]+$`)
 
 // ErrUnverified means security reported success but reading the item back
@@ -104,6 +107,12 @@ func (k Keychain) Write(value string) error {
 	}
 	if !keychainValue.MatchString(value) {
 		return errors.New("webhook secret holds a character the Keychain writer does not pass to security")
+	}
+	if len(value) > MaxKeychainLen {
+		return fmt.Errorf("webhook secret is longer than %d characters, which the Keychain writer does not pass to security", MaxKeychainLen)
+	}
+	if value[0] == '-' {
+		return errors.New("webhook secret starts with -, which security would read as an option")
 	}
 	exists, err := k.Exists()
 	if err != nil {
