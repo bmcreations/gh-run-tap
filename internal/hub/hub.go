@@ -26,6 +26,10 @@ const (
 	SubsPerConn   = 32
 	DefaultTTL    = 24 * time.Hour
 	MaxTTLMinutes = 7 * 24 * 60
+	// ReplayMax caps the replayed states one subscribe returns. It equals
+	// tapsock.QueueCap, the per-connection queue, which this package
+	// cannot import.
+	ReplayMax = 256
 )
 
 // Sink receives what the fan-out sends to one connection. Every method must
@@ -354,6 +358,10 @@ func (h *Hub) Subscribe(sink Sink, r SubRequest) (Subscription, []*event.Event, 
 			c.Line = event.Line(c, now)
 			replays = append(replays, c)
 		}
+	}
+	// Runs are oldest first, so the most recent ReplayMax are the tail.
+	if len(replays) > ReplayMax {
+		replays = replays[len(replays)-ReplayMax:]
 	}
 	return s.describe(), replays, nil
 }

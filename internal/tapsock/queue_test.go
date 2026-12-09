@@ -4,7 +4,15 @@ import (
 	"testing"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
+	"github.com/bmcreations/gh-run-tap/internal/hub"
 )
+
+// One subscribe's replay fits the queue a live event would use.
+func TestReplayCapMatchesQueueCap(t *testing.T) {
+	if hub.ReplayMax != QueueCap {
+		t.Errorf("hub.ReplayMax = %d, QueueCap = %d; spec section 9 sets both to 256", hub.ReplayMax, QueueCap)
+	}
+}
 
 // Check 11 at the queue: past 256 items the oldest are dropped and counted,
 // so the writer sends one gap line before the items that remain.

@@ -368,3 +368,30 @@ func TestDedupeCapAndTTL(t *testing.T) {
 		t.Fatal("GUID still a duplicate after the TTL")
 	}
 }
+
+// A subscribe that matches more cached runs than ReplayMax returns only the
+// most recent ReplayMax of them, oldest first like an uncapped replay.
+func TestReplayCap(t *testing.T) {
+	h, _ := newHub()
+	const runs = hub.ReplayMax + 44
+	base := testkit.Now.Add(-time.Hour)
+	for i := 0; i < runs; i++ {
+		body := testkit.Mutate(t, testkit.Fixture(t, "completed.payload.json"), func(p map[string]any) {
+			testkit.Run(p)["id"] = 1000 + i
+			testkit.Run(p)["updated_at"] = base.Add(time.Duration(i) * time.Second).Format(time.RFC3339)
+		})
+		h.Ingest(ev(t, body))
+	}
+	_, replays := subscribe(t, h, &sink{}, hub.SubRequest{SHA: testkit.SHA})
+	if len(replays) != hub.ReplayMax {
+		t.Fatalf("replayed %d runs, want %d", len(replays), hub.ReplayMax)
+	}
+	if first, last := replays[0].RunID, replays[len(replays)-1].RunID; first != 1000+runs-hub.ReplayMax || last != 1000+runs-1 {
+		t.Errorf("replayed runs %d to %d, want %d to %d", first, last, 1000+runs-hub.ReplayMax, 1000+runs-1)
+	}
+	for i := 1; i < len(replays); i++ {
+		if replays[i].RunID != replays[i-1].RunID+1 {
+			t.Fatalf("replay %d is run %d after run %d, want oldest first", i, replays[i].RunID, replays[i-1].RunID)
+		}
+	}
+}
