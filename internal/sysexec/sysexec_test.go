@@ -3,6 +3,7 @@ package sysexec_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -30,6 +31,11 @@ func TestMain(m *testing.M) {
 		os.Exit(7)
 	case "sleep":
 		time.Sleep(time.Minute)
+		os.Exit(0)
+	case "pgrp":
+		// Print this process's group and its parent's.
+		ppg, _ := syscall.Getpgid(os.Getppid())
+		fmt.Printf("%d %d", syscall.Getpgrp(), ppg)
 		os.Exit(0)
 	case "stubborn":
 		// Ignore SIGTERM, so only the SIGKILL after the grace ends it.
@@ -124,6 +130,25 @@ func TestRunKillsAfterGrace(t *testing.T) {
 	}
 	if d > time.Second+sysexec.WaitDelay+3*time.Second {
 		t.Fatalf("Run took %v; the child was not killed after the grace", d)
+	}
+}
+
+// The child leads its own process group, so a terminal Ctrl-C sent to the
+// foreground group reaches gh-run-tap and not a gh call in flight.
+func TestRunOwnProcessGroup(t *testing.T) {
+	res, err := sysexec.Exec{}.Run(context.Background(), sysexec.Cmd{Path: self(t), Env: []string{childEnv + "=pgrp"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var child, parent int
+	if _, err := fmt.Sscanf(string(res.Stdout), "%d %d", &child, &parent); err != nil {
+		t.Fatalf("child printed %q: %v", res.Stdout, err)
+	}
+	if parent != syscall.Getpgrp() {
+		t.Fatalf("child saw parent group %d; this process is in %d", parent, syscall.Getpgrp())
+	}
+	if child == parent {
+		t.Fatalf("child is in its parent's process group %d", child)
 	}
 }
 

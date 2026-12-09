@@ -46,15 +46,18 @@ type Runner interface {
 	Run(ctx context.Context, c Cmd) (Result, error)
 }
 
-// Exec runs programs with os/exec, with no shell. The context bounds the
-// run: when it ends the child gets SIGTERM, then SIGKILL after WaitDelay,
+// Exec runs programs with os/exec, with no shell. Each child leads its own
+// process group, so a Ctrl-C at the terminal reaches only this process,
+// which decides what happens to a call in flight. The context bounds the
+// run: when it ends the group gets SIGTERM, then SIGKILL after WaitDelay,
 // and Run returns ctx.Err().
 type Exec struct{}
 
 // Run implements Runner.
 func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	cmd := exec.CommandContext(ctx, c.Path, c.Args...)
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = WaitDelay
 	env := c.Env
 	if env == nil {
@@ -67,6 +70,10 @@ func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
+	if cmd.Process != nil && ctx.Err() != nil {
+		// WaitDelay's SIGKILL reaches only the leader.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	res := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
 	if ctx.Err() != nil {
 		return res, ctx.Err()
