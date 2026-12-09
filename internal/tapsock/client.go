@@ -55,7 +55,7 @@ func Dial(ctx context.Context, path string) (*Client, error) {
 	if !sc.Scan() || json.Unmarshal(sc.Bytes(), &hello) != nil || hello.Type != TypeHello {
 		nc.Close()
 		if hello.Type == TypeError {
-			return nil, fmt.Errorf("daemon refused the connection: %s", hello.Message)
+			return nil, fmt.Errorf("daemon refused the connection: %w", &ReplyError{Code: hello.Code, Message: hello.Message})
 		}
 		return nil, errors.New("daemon sent no hello")
 	}

@@ -4,6 +4,9 @@
 //	gh-run-tap serve   the shared daemon: webhook receiver plus socket
 //	gh-run-tap mcp     the stdio MCP channel server for one Claude Code session
 //	gh-run-tap version the build's version, commit and date
+//	gh-run-tap stream  one key's run states as text or NDJSON lines
+//	gh-run-tap wait    block until one key's runs settle, complete or change
+//	gh-run-tap t3      forward one key's run states to a T3 Code thread
 package main
 
 import (
@@ -42,6 +45,14 @@ const usage = `usage:
   gh-run-tap serve [--port 18470] [--allow-host host:port]... [--socket path] [--log-file path]
   gh-run-tap mcp [--socket path]
   gh-run-tap version
+  gh-run-tap stream --repo owner/name (--sha hex | --pr n | --workflow name)
+                    [--ttl-minutes 1440] [--only-final] [--json] [--socket path]
+  gh-run-tap wait --repo owner/name (--sha hex | --pr n | --workflow name)
+                  [--until settled|completed|change] [--timeout 55s] [--after cursor]
+                  [--json] [--socket path]
+  gh-run-tap t3 --thread id --repo owner/name (--sha hex | --pr n | --workflow name)
+                [--ttl-minutes 1440] [--all-states] [--max-messages 20]
+                [--base-dir dir] [--dry-run] [--socket path]
 `
 
 type hostList []string
@@ -62,6 +73,12 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		return runMCP(args[1:], log, stderr)
 	case "version":
 		return printVersion(args[1:], stdout, stderr)
+	case "stream":
+		return withSignals(func(ctx context.Context) int { return stream(ctx, args[1:], stdout, stderr, log) })
+	case "wait":
+		return withSignals(func(ctx context.Context) int { return waitCmd(ctx, args[1:], stdout, stderr, log) })
+	case "t3":
+		return withSignals(func(ctx context.Context) int { return t3Cmd(ctx, args[1:], getenv, stdout, stderr, log) })
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0

@@ -258,7 +258,7 @@ func TestUsage(t *testing.T) {
 // The agent-agnostic core must not depend on the MCP SDK; only the channel
 // adapter and the command do.
 func TestCoreHasNoMCPDependency(t *testing.T) {
-	for _, pkg := range []string{"event", "hub", "receiver", "secret", "tapsock", "daemon"} {
+	for _, pkg := range []string{"event", "hub", "receiver", "secret", "tapsock", "daemon", "tapclient", "t3adapter"} {
 		out, err := exec.Command("go", "list", "-deps", "github.com/bmcreations/gh-run-tap/internal/"+pkg).CombinedOutput()
 		if err != nil {
 			t.Fatalf("go list %s: %v\n%s", pkg, err, out)

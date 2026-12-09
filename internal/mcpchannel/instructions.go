@@ -10,4 +10,7 @@ const instructions = `gh-run-tap tells this session when GitHub Actions runs cha
 4. GitHub sends nothing while a run sits queued between requested and in_progress, so silence is not success.
 5. The first subscribe result names a canary_id. Say in your reply that a kind="canary" message with that canary_id should follow. If none arrives, channel messages are not reaching this session: use list instead.
 6. Fallback when channels are off or a run goes quiet: gh run watch <run_id> --exit-status.
-7. Call unsubscribe when the wait is over. Subscriptions also end after ttl_minutes (default 1440).`
+7. Call unsubscribe when the wait is over. Subscriptions also end after ttl_minutes (default 1440).
+8. When no channel message arrives, call wait instead: it blocks until the runs settle, one completes or any changes (until), or until timeout_seconds (default 55). It needs no subscribe and sends no channel message.
+9. Pass each wait result's cursor back as after on the next call, so the same states are not returned twice.
+10. outcome "timeout" means "not yet", not failure: call again with after. settled covers only runs the webhook has reported; a workflow GitHub has not requested yet is invisible.`
