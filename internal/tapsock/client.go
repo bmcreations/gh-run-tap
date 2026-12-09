@@ -129,8 +129,9 @@ func (c *Client) readLoop(sc *bufio.Scanner) {
 			c.mu.Unlock()
 			if p != nil {
 				// The hook runs before the next line is read, so state it
-				// records is in place before any later event arrives.
-				if p.hook != nil {
+				// records is in place before any later event arrives. An
+				// error reply creates no state, so it skips the hook.
+				if p.hook != nil && r.Type == TypeOK {
 					p.hook(&r)
 				}
 				p.ch <- r
@@ -140,7 +141,7 @@ func (c *Client) readLoop(sc *bufio.Scanner) {
 }
 
 // Do sends req and waits for its reply. hook, when not nil, runs on the
-// reader goroutine before any later line is read. An error reply from the
+// reader goroutine before any later line is read, and only for an ok reply. An error reply from the
 // daemon is returned as a *ReplyError.
 func (c *Client) Do(ctx context.Context, req Request, hook func(*Reply)) (Reply, error) {
 	c.reqMu.Lock()

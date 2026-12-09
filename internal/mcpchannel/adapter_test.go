@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -415,6 +416,75 @@ func TestReconnect(t *testing.T) {
 	subs := l.Structured["subscriptions"].([]any)
 	if len(subs) != 1 || subs[0].(map[string]any)["sub_id"] != "s1" {
 		t.Errorf("subscriptions = %v", subs)
+	}
+}
+
+// A daemon restart that keeps its cache (same hub) re-sends the
+// subscription with its original expiry. A state the session saw in the
+// subscribe result is not pushed again; a state that arrived during the
+// outage is pushed with replay="true".
+func TestReconnectReplaysOnlyNewer(t *testing.T) {
+	path := filepath.Join(testkit.SocketDir(t), "tap.sock")
+	s1, h := startDaemon(t, path)
+	h.Ingest(fixtureEvent(t, testkit.Fixture(t, "requested.payload.json"), "g1"))
+	p := startAdapter(t, path)
+	p.initialize("2025-11-25")
+	r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": testkit.SHA})
+	if n := len(r.Structured["replayed"].([]any)); n != 1 {
+		t.Fatalf("replayed %d states, want 1", n)
+	}
+	expires := r.Structured["expires_at"]
+	p.channel() // canary
+
+	s1.Close()
+	other := fixtureEvent(t, testkit.Fixture(t, "completed.payload.json"), "g2")
+	other.RunID++
+	h.Ingest(other)
+	s2, err := tapsock.Listen(path, h, testkit.Logger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s2.Serve()
+	t.Cleanup(func() { s2.Close() })
+
+	if gap := p.channel(); gap.Meta["kind"] != "gap" {
+		t.Fatalf("want gap, got %+v", gap)
+	}
+	c := p.channel()
+	if c.Meta["run_id"] != strconv.FormatInt(other.RunID, 10) || c.Meta["replay"] != "true" || c.Meta["sub_id"] != "s1" {
+		t.Fatalf("after reconnect = %+v", c)
+	}
+	p.none()
+
+	l, _ := p.call("list", map[string]any{})
+	subs := l.Structured["subscriptions"].([]any)
+	if len(subs) != 1 || subs[0].(map[string]any)["expires_at"] != expires {
+		t.Errorf("subscriptions = %v, want expires_at %v", subs, expires)
+	}
+}
+
+// A refused subscribe leaves no subscription behind, so a reconnect has
+// nothing to re-send and pushes no gap.
+func TestRefusedSubscribeLeavesNoSub(t *testing.T) {
+	path := filepath.Join(testkit.SocketDir(t), "tap.sock")
+	s1, _ := startDaemon(t, path)
+	p := startAdapter(t, path)
+	p.initialize("2025-11-25")
+	if r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": "abc"}); !r.IsError {
+		t.Fatalf("subscribe with a short sha = %+v", r)
+	}
+
+	s1.Close()
+	startDaemon(t, path)
+	l, _ := p.call("list", map[string]any{})
+	if subs := l.Structured["subscriptions"].([]any); len(subs) != 0 {
+		t.Errorf("subscriptions = %v", subs)
+	}
+	p.none()
+
+	r, _ := p.call("subscribe", map[string]any{"repo": testkit.Repo, "sha": testkit.SHA})
+	if r.Structured["sub_id"] != "s1" {
+		t.Errorf("first accepted subscribe = %v, want sub_id s1", r.Structured)
 	}
 }
 

@@ -136,10 +136,15 @@ func (a *Adapter) subscribe(ctx context.Context, _ *mcp.CallToolRequest, in Subs
 	}
 
 	now := a.opts.Now()
-	out := SubscribeResult{SubID: s.id, ExpiresAt: s.expiresAt, Replayed: []RunState{}, Note: r.Note}
+	out := SubscribeResult{SubID: s.id, ExpiresAt: s.expiresAt, Replayed: []RunState{}, Note: event.Sanitize(r.Note, lineCap)}
+	a.mu.Lock()
 	for _, e := range r.Replays {
 		out.Replayed = append(out.Replayed, runState(e, now))
+		// The session has now seen this state, so a replay after a
+		// reconnect must not push it again.
+		a.markLocked(runKey(e), runMark{attempt: e.Attempt, rank: event.Rank(e.Action)})
 	}
+	a.mu.Unlock()
 
 	a.mu.Lock()
 	first := a.canaryID == ""
@@ -217,11 +222,11 @@ func (a *Adapter) list(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) 
 			ExpiresAt: si.ExpiresAt, Runs: []RunState{},
 		}
 		for _, ri := range si.Runs {
-			ls.Runs = append(ls.Runs, RunState{
+			ls.Runs = append(ls.Runs, cleanRun(RunState{
 				Line: ri.Line, RunID: ri.RunID, Attempt: ri.Attempt, Workflow: ri.Workflow,
 				Action: ri.Action, Conclusion: ri.Conclusion, Status: ri.Status, SHA: ri.SHA,
 				UpdatedAt: ri.UpdatedAt, Age: ri.Age, URL: ri.URL,
-			})
+			}))
 		}
 		out.Subscriptions = append(out.Subscriptions, ls)
 	}
@@ -237,9 +242,25 @@ func (a *Adapter) list(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) 
 }
 
 func runState(e *event.Event, now time.Time) RunState {
-	return RunState{
+	return cleanRun(RunState{
 		Line: e.Line, RunID: e.RunID, Attempt: e.Attempt, Workflow: e.Workflow,
 		Action: e.Action, Conclusion: e.Conclusion, Status: e.Status, SHA: e.SHA,
 		UpdatedAt: e.UpdatedAt, Age: event.Age(now.Sub(e.UpdatedAt)), URL: e.URL,
+	})
+}
+
+// cleanRun applies the untrusted-text rule to a tool-result run state, as
+// push does for channel messages.
+func cleanRun(s RunState) RunState {
+	s.Line = event.Sanitize(s.Line, lineCap)
+	s.Workflow = event.Sanitize(s.Workflow, metaValueCap)
+	s.Action = event.Sanitize(s.Action, metaValueCap)
+	s.Status = event.Sanitize(s.Status, metaValueCap)
+	s.SHA = event.Sanitize(s.SHA, metaValueCap)
+	s.URL = event.Sanitize(s.URL, lineCap)
+	if s.Conclusion != nil {
+		c := event.Sanitize(*s.Conclusion, metaValueCap)
+		s.Conclusion = &c
 	}
+	return s
 }

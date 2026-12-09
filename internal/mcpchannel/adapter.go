@@ -34,7 +34,7 @@ const (
 const lastMax = hub.RunMax
 
 // metaValueCap bounds every channel meta value after sanitizing.
-const metaValueCap = 120
+const metaValueCap = 140
 
 // lineCap bounds the channel content line. A line is at most about 340
 // characters (spec section 9).
@@ -351,7 +351,7 @@ func (a *Adapter) pump(c *tapsock.Client) {
 // after a reconnect; it is pushed only when newer than the last state this
 // session delivered for the run.
 func (a *Adapter) deliver(ctx context.Context, e *event.Event, replay bool) {
-	key := e.Repo + "#" + strconv.FormatInt(e.RunID, 10)
+	key := runKey(e)
 	mark := runMark{attempt: e.Attempt, rank: event.Rank(e.Action)}
 
 	a.mu.Lock()
@@ -369,6 +369,20 @@ func (a *Adapter) deliver(ctx context.Context, e *event.Event, replay bool) {
 		a.mu.Unlock()
 		return
 	}
+	a.markLocked(key, mark)
+	a.mu.Unlock()
+
+	a.push(ctx, e.Line, runMeta(e, subID, replay))
+}
+
+func runKey(e *event.Event) string {
+	return e.Repo + "#" + strconv.FormatInt(e.RunID, 10)
+}
+
+// markLocked records mark as the last state this session saw for the run,
+// unless it already saw a newer one. a.mu must be held.
+func (a *Adapter) markLocked(key string, mark runMark) {
+	prev, seen := a.last[key]
 	if !seen {
 		a.lastOrder = append(a.lastOrder, key)
 		if len(a.lastOrder) > lastMax {
@@ -379,9 +393,6 @@ func (a *Adapter) deliver(ctx context.Context, e *event.Event, replay bool) {
 	if !seen || prev.less(mark) {
 		a.last[key] = mark
 	}
-	a.mu.Unlock()
-
-	a.push(ctx, e.Line, runMeta(e, subID, replay))
 }
 
 // runMeta builds the attributes of a kind="run" message (spec section 5).
@@ -456,7 +467,7 @@ func newCanaryID() string {
 func errText(err error) string {
 	var re *tapsock.ReplyError
 	if errors.As(err, &re) {
-		return strings.TrimSpace(re.Code + ": " + re.Message)
+		return event.Sanitize(strings.TrimSpace(re.Code+": "+re.Message), lineCap)
 	}
-	return err.Error()
+	return event.Sanitize(err.Error(), lineCap)
 }
