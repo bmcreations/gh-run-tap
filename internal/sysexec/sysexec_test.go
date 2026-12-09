@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -36,6 +37,17 @@ func TestMain(m *testing.M) {
 		// Print this process's group and its parent's.
 		ppg, _ := syscall.Getpgid(os.Getppid())
 		fmt.Printf("%d %d", syscall.Getpgrp(), ppg)
+		os.Exit(0)
+	case "family":
+		// Start a sleeping grandchild, print its pid, then sleep.
+		exe, _ := os.Executable()
+		gc := exec.Command(exe)
+		gc.Env = append(os.Environ(), childEnv+"=sleep")
+		if err := gc.Start(); err != nil {
+			os.Exit(3)
+		}
+		fmt.Print(gc.Process.Pid)
+		time.Sleep(time.Minute)
 		os.Exit(0)
 	case "stubborn":
 		// Ignore SIGTERM, so only the SIGKILL after the grace ends it.
@@ -149,6 +161,33 @@ func TestRunOwnProcessGroup(t *testing.T) {
 	}
 	if child == parent {
 		t.Fatalf("child is in its parent's process group %d", child)
+	}
+}
+
+// A timeout ends the child's whole group, so nothing the child started
+// outlives the run.
+func TestRunTimeoutKillsGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, err := sysexec.Exec{}.Run(ctx, sysexec.Cmd{Path: self(t), Env: []string{childEnv + "=family"}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run error = %v", err)
+	}
+	if d := time.Since(start); d >= sysexec.WaitDelay {
+		t.Errorf("Run took %v, past the SIGTERM grace", d)
+	}
+	var gpid int
+	if _, err := fmt.Sscanf(string(res.Stdout), "%d", &gpid); err != nil || gpid <= 0 {
+		t.Fatalf("child printed %q: %v", res.Stdout, err)
+	}
+	t.Cleanup(func() { syscall.Kill(gpid, syscall.SIGKILL) })
+	deadline := time.Now().Add(3 * time.Second)
+	for syscall.Kill(gpid, 0) != syscall.ESRCH {
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild %d outlived the timeout", gpid)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

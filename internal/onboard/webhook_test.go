@@ -150,6 +150,8 @@ func TestSmeeURLWithPort(t *testing.T) {
 	}
 	h.stdout.Reset()
 	h.stderr.Reset()
+	// D8 refuses the saved URL without printing it.
+	wantStatus(t, h.report(), "D8", StatusFail, "a smee.io URL may not name a port")
 	h.doctor()
 	if strings.Contains(h.output(), "smee.io:8443") {
 		t.Errorf("doctor:\n%s", h.output())
