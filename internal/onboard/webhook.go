@@ -240,6 +240,11 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 		s.hookFail("webhooks: %s failed: %v", t, err)
 		return ExitOK
 	}
+	// gh calls run to completion after a signal, so stop here rather than
+	// create a hook only to roll it back.
+	if ctx.Err() != nil {
+		return s.stopped(ctx)
+	}
 	adopt, others := classify(hs, url)
 	if len(others) > 0 {
 		s.note("webhooks: %s: hooks %s also post to this URL; left alone", t, joinIDs(others))
@@ -327,6 +332,9 @@ func (s *setupRun) verify(ctx context.Context, g gh, t target, id int64) (ok boo
 		return false, "", err
 	}
 	before := s.status(ctx, ProbeTimeout)
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
 	start := s.e.Now()
 	r, cerr := g.call(ctx, "POST", hookPath(t, id)+"/pings", nil)
 	if ctx.Err() != nil {

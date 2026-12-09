@@ -133,18 +133,19 @@ func (u *uninstallRun) hooks(ctx context.Context) {
 		}
 		u.note("hooks: left %s hook %d: setup adopted it and did not create it", target{scope: h.Scope, name: h.Target}, h.ID)
 	}
+	want := u.o.hooks
+	if len(created) > 0 && !want && u.interactive() {
+		want = u.ask.ask(fmt.Sprintf("Delete the %d webhook(s) setup created?", len(created)), false)
+		if ctx.Err() != nil {
+			// The state file stays as it was, adopted hooks included.
+			return
+		}
+	}
 	// A dry run updates u.st as the real run would, without writing it, so
 	// its state-file line matches what the real run does.
 	u.st.Hooks = created
 	if len(created) == 0 {
 		return
-	}
-	want := u.o.hooks
-	if !want && u.interactive() {
-		want = u.ask.ask(fmt.Sprintf("Delete the %d webhook(s) setup created?", len(created)), false)
-		if ctx.Err() != nil {
-			return
-		}
 	}
 	if !want {
 		for _, h := range created {

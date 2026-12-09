@@ -610,7 +610,9 @@ func TestUninstallHooks(t *testing.T) {
 		if len(h.ghAPI("DELETE")) != 0 || !h.sys.loaded {
 			t.Errorf("acted after the signal: %v", h.callNames())
 		}
-		want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: id, Created: true}}
+		// The adopted record stays too: a cancelled run leaves the state
+		// file as it was.
+		want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: id, Created: true}, {Scope: scopeRepo, Target: "o/adopted", ID: 5}}
 		if !reflect.DeepEqual(h.state().Hooks, want) {
 			t.Errorf("hooks = %+v", h.state().Hooks)
 		}
@@ -707,13 +709,15 @@ func TestHookSignal(t *testing.T) {
 		name  string
 		cause error
 		want  int
-		// at is the gh api call the signal arrives during.
-		at    string
-		adopt bool
+		// method and at are the gh api call the signal arrives during;
+		// method defaults to POST.
+		method, at string
+		adopt      bool
 	}{
 		{name: "SIGINT during the ping wait", at: "/pings", want: ExitSIGINT},
 		{name: "SIGTERM during the ping wait", cause: ErrSIGTERM, at: "/pings", want: ExitSIGTERM},
 		{name: "SIGINT during the create", at: "/hooks", want: ExitSIGINT},
+		{name: "SIGINT during the list", method: "GET", at: "/hooks?per_page=100&page=1", want: ExitSIGINT},
 		{name: "SIGINT, adopted", at: "/pings", want: ExitSIGINT, adopt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -723,13 +727,26 @@ func TestHookSignal(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
+			method := tc.method
+			if method == "" {
+				method = "POST"
+			}
 			h.sys.onRun = func(c sysexec.Cmd) {
-				if c.Path == ghBin && len(c.Args) > 6 && c.Args[4] == "POST" && strings.HasSuffix(c.Args[6], tc.at) {
+				if c.Path == ghBin && len(c.Args) > 6 && c.Args[4] == method && strings.HasSuffix(c.Args[6], tc.at) {
 					cancel(tc.cause)
 				}
 			}
 			if code := Setup(ctx, h.env, []string{"--non-interactive", "--repo", "o/r"}); code != tc.want {
 				t.Fatalf("exit %d, want %d\n%s", code, tc.want, h.output())
+			}
+			if method == "GET" {
+				if n := len(h.ghAPI("GET")); n != 1 || len(h.ghAPI("POST")) != 0 || len(h.ghAPI("DELETE")) != 0 {
+					t.Errorf("gh api after the signal: %v", h.callNames())
+				}
+				if len(h.state().Hooks) != 0 {
+					t.Errorf("hooks recorded: %+v", h.state().Hooks)
+				}
+				return
 			}
 			if len(h.state().Hooks) != 0 {
 				t.Errorf("hooks recorded: %+v", h.state().Hooks)
