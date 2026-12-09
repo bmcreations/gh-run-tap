@@ -84,9 +84,16 @@ func (g *fakeGH) find(target string, id int64) (int, *fakeHook) {
 // restart gives the daemon a fresh hub, as a real restart would.
 func (g *fakeGH) restart() { g.hub = hub.New(func() time.Time { return g.f.h.now }) }
 
+// include is gh api --include output. Like real gh, a status of 400 or
+// more also exits 1 with "gh: <message> (HTTP NNN)" on stderr.
 func include(status int, body any) sysexec.Result {
 	b, _ := json.Marshal(body)
-	return sysexec.Result{Stdout: []byte(fmt.Sprintf("HTTP/2.0 %d %s\r\nContent-Type: application/json; charset=utf-8\r\nX-Github-Request-Id: ABCD\r\n\r\n%s", status, http.StatusText(status), b))}
+	res := sysexec.Result{Stdout: []byte(fmt.Sprintf("HTTP/2.0 %d %s\r\nContent-Type: application/json; charset=utf-8\r\nX-Github-Request-Id: ABCD\r\n\r\n%s", status, http.StatusText(status), b))}
+	if status >= 400 {
+		res.ExitCode = 1
+		res.Stderr = []byte(fmt.Sprintf("gh: %s (HTTP %d)\n", http.StatusText(status), status))
+	}
+	return res
 }
 
 func (g *fakeGH) reply(c sysexec.Cmd) sysexec.Result {
