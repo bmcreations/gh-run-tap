@@ -16,6 +16,7 @@ import (
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
 	"github.com/bmcreations/gh-run-tap/internal/hub"
+	"github.com/bmcreations/gh-run-tap/internal/privdir"
 )
 
 // DefaultPath returns ~/.gh-run-tap/tap.sock.
@@ -51,7 +52,7 @@ type Server struct {
 // held until Close, so two daemons cannot remove each other's socket. Only
 // a socket is ever removed from path.
 func Listen(path string, h *hub.Hub, log *slog.Logger) (*Server, error) {
-	if err := socketDir(filepath.Dir(path)); err != nil {
+	if err := privdir.Ensure(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
@@ -71,29 +72,6 @@ func Listen(path string, h *hub.Hub, log *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	return &Server{hub: h, log: log, path: path, ln: ln, lock: lock, conns: map[*conn]struct{}{}}, nil
-}
-
-func socketDir(dir string) error {
-	fi, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-		return os.Chmod(dir, 0o700)
-	}
-	if err != nil {
-		return err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	switch {
-	case !fi.IsDir():
-		return fmt.Errorf("%s is not a directory", dir)
-	case !ok || int(st.Uid) != os.Getuid():
-		return fmt.Errorf("%s is not owned by this user", dir)
-	case fi.Mode().Perm()&0o077 != 0:
-		return fmt.Errorf("%s has mode %v; run chmod 700 on it", dir, fi.Mode().Perm())
-	}
-	return nil
 }
 
 // listen is called with the lock held.
