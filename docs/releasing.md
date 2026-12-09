@@ -83,7 +83,7 @@ People can install from the repository's own marketplace without this listing: `
 
 Not done.
 
-1. Check that `.cursor-plugin/marketplace.json` and `plugins/gh-run-tap/.cursor-plugin/plugin.json` carry the release version.
+1. Check that `plugins/gh-run-tap/.cursor-plugin/plugin.json` carries the release version.
 2. Submit the repository at cursor.com/marketplace/publish.
 
 ### MCP Registry
@@ -91,8 +91,8 @@ Not done.
 Not done. `mcp-publisher` reads `server.json` at the repository root.
 
 1. `mcp-publisher init` only if `server.json` has to be regenerated; the committed file already passes the root tests.
-2. `mcp-publisher login github`, as a member of `bmcreations`, since the name `io.github.bmcreations/gh-run-tap` is checked against the GitHub namespace.
+2. `mcp-publisher login github`, signed in as a member of the `bmcreations` organization, since the name `io.github.bmcreations/gh-run-tap` is checked against that GitHub namespace.
 3. `mcp-publisher publish`.
-4. Confirm the entry: `curl "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.bmcreations/gh-run-tap"`.
+4. Confirm the entry: `curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.bmcreations/gh-run-tap"`.
 
-Publish again after each tag, once `server.json` has the new version. The registry refuses a version it already holds.
+Publish again after each tag, once `server.json` has the new version.

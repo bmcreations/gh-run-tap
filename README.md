@@ -25,7 +25,7 @@ go install github.com/bmcreations/gh-run-tap/cmd/gh-run-tap@latest
 
 `gh-run-tap version` prints the version, commit and build date. A `go install` build reports `dev`. [docs/releasing.md](docs/releasing.md) covers cutting a release.
 
-Then connect an agent. Every route below runs `gh-run-tap mcp` from the binary you just installed; none of them downloads one.
+Then connect an agent. The MCP routes below run `gh-run-tap mcp` from the binary you just installed; none of them downloads one.
 
 - Claude Code: `/plugin marketplace add bmcreations/gh-run-tap`, then `/plugin install gh-run-tap@gh-run-tap`. The plugin carries the MCP server and the `gh-run-tap` skill, which tells the agent when to wait on a run and how to read the result.
 - Other agents that load skills: `npx skills add bmcreations/gh-run-tap` installs the skill only.
@@ -36,7 +36,7 @@ Then connect an agent. Every route below runs `gh-run-tap mcp` from the binary y
 { "mcpServers": { "gh-run-tap": { "command": "gh-run-tap", "args": ["mcp"] } } }
 ```
 
-Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. `gh-run-tap doctor` checks each piece, and `gh-run-tap uninstall` removes what setup added.
+Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. `gh-run-tap doctor` checks each piece. `gh-run-tap uninstall` removes the webhooks and the service, and the skill and secret too when you pass `--skill` and `--secret` or answer yes.
 
 ## Build and test
 

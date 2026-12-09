@@ -94,9 +94,19 @@ func TestManifestsAgree(t *testing.T) {
 		}
 	}
 	// Claude Code finds the skill in the plugin's skills directory; a
-	// skills field in the marketplace entry would replace that.
+	// skills field in the marketplace or its plugin entry would replace
+	// that.
 	if claudeMkt.Skills != nil {
 		t.Error(".claude-plugin/marketplace.json has a skills field")
+	}
+	var entries struct {
+		Plugins []map[string]json.RawMessage `json:"plugins"`
+	}
+	readJSON(t, ".claude-plugin/marketplace.json", &entries)
+	for _, p := range entries.Plugins {
+		if _, ok := p["skills"]; ok {
+			t.Errorf("plugin entry %s has a skills field", p["name"])
+		}
 	}
 	if cursorMkt.Metadata.Description == "" {
 		t.Error(".cursor-plugin/marketplace.json has no metadata.description")
