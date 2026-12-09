@@ -14,14 +14,18 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/bmcreations/gh-run-tap/internal/daemon"
+	"github.com/bmcreations/gh-run-tap/internal/logfile"
 	"github.com/bmcreations/gh-run-tap/internal/mcpchannel"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
+	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/tapsock"
 )
 
@@ -30,14 +34,14 @@ var version = "dev"
 
 // keychain is the Keychain lookup. Tests replace it so they never read the
 // real Keychain.
-var keychain secret.Lookup = secret.Keychain
+var keychain secret.Lookup = secret.Keychain{Runner: sysexec.Exec{}, GOOS: runtime.GOOS}.Lookup
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
 }
 
 const usage = `usage:
-  gh-run-tap serve [--port 18470] [--allow-host host:port]... [--socket path]
+  gh-run-tap serve [--port 18470] [--allow-host host:port]... [--socket path] [--log-file path]
   gh-run-tap mcp [--socket path]
 `
 
@@ -82,29 +86,60 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 	var hosts hostList
 	fs.Var(&hosts, "allow-host", "extra Host header value to accept, such as the tunnel hostname (repeatable)")
 	sock := fs.String("socket", "", "socket path (default ~/.gh-run-tap/tap.sock)")
+	logFile := fs.String("log-file", "", "write the log to this file, mode 0600, rotated at 5 MiB with one previous file kept (default stderr)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *sock == "" {
-		p, ok := defaultSocket(stderr)
-		if !ok {
+
+	// fail reports an error that stops serve. Under a service manager
+	// nobody reads stderr, so it goes to the log file too. err never
+	// contains the secret.
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "gh-run-tap: %v\n", err)
+		if *logFile != "" {
+			log.Error("serve cannot start", "err", err.Error())
+		}
+		return 1
+	}
+	if *logFile != "" {
+		w, err := logfile.Open(*logFile, logfile.MaxBytes)
+		if err != nil {
+			fmt.Fprintf(stderr, "gh-run-tap: %v\n", err)
 			return 1
+		}
+		defer w.Close()
+		log = slog.New(slog.NewTextHandler(w, nil))
+		if crash, err := logfile.OpenCrash(logfile.CrashPath(*logFile)); err != nil {
+			log.Warn("no crash log", "err", err.Error())
+		} else if err := debug.SetCrashOutput(crash, debug.CrashOptions{}); err != nil {
+			crash.Close()
+			log.Warn("no crash log", "err", err.Error())
+		} else {
+			crash.Close() // SetCrashOutput holds its own duplicate.
+		}
+	}
+	if *sock == "" {
+		p, err := tapsock.DefaultPath()
+		if err != nil {
+			return fail(err)
 		}
 		*sock = p
 	}
 
-	s, err := secret.Load(getenv, keychain)
+	home, err := os.UserHomeDir()
 	if err != nil {
-		// err never contains the secret.
-		fmt.Fprintf(stderr, "gh-run-tap: %v\n", err)
-		return 1
+		return fail(err)
+	}
+	file := secret.File{Path: secret.DefaultFile(home), UID: os.Getuid()}
+	s, err := secret.Load(getenv, keychain, file.Lookup)
+	if err != nil {
+		return fail(err)
 	}
 	d, err := daemon.Start(daemon.Config{
 		Secret: s, Port: *port, AllowHosts: hosts, SocketPath: *sock, Logger: log,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "gh-run-tap: %v\n", err)
-		return 1
+		return fail(err)
 	}
 
 	sigs := make(chan os.Signal, 1)

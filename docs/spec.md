@@ -145,7 +145,7 @@ Every rejection increments a counter that `list` and `status` report. A cap set 
 
 ### 4.3 Secret
 
-- Source: `GH_RUN_TAP_SECRET`, else the macOS Keychain item with service `gh-run-tap` and account `webhook-secret`. Keychain is the documented default; the env var is for tests.
+- Sources, in order: `GH_RUN_TAP_SECRET`, the macOS Keychain item with service `gh-run-tap` and account `webhook-secret`, then the 0600 file `~/.gh-run-tap/secret` (slice 3 spec section 4.3). A Keychain error other than not-found falls through to the file and is reported only when the file is absent. Keychain is the default on macOS and the file on Linux; the env var is for tests.
 - With no secret, or one under 32 characters, the daemon refuses to start. There is no unsigned mode.
 - The secret is never logged, never sent on the socket and never returned by a tool. Logs hold the delivery GUID, event, action, repo, run id and verdict, and no body.
 - One secret in Slice 1. Accepting a previous secret during rotation is Slice 2+.
