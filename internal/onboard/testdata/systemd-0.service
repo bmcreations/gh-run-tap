@@ -1,0 +1,11 @@
+[Unit]
+Description=gh-run-tap webhook daemon
+
+[Service]
+ExecStart=/opt/homebrew/bin/gh-run-tap serve --port 18470 --log-file /Users/tester/.gh-run-tap/serve.log
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

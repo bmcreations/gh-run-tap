@@ -33,6 +33,9 @@ jobs:
           fi
       - name: go test
         run: go test -race -count=1 ./...
+      # B10 skips when the platform tool cannot run; -v prints why.
+      - name: unit lint (B10)
+        run: go test -count=1 -v -run TestRenderedUnitsLint ./internal/onboard/
 
   # The release build without publishing (slice 3 spec, check B15). The tap
   # token is a dummy: --skip=publish renders the formula but pushes nothing.

@@ -7,6 +7,9 @@
 //	gh-run-tap stream  one key's run states as text or NDJSON lines
 //	gh-run-tap wait    block until one key's runs settle, complete or change
 //	gh-run-tap t3      forward one key's run states to a T3 Code thread
+//	gh-run-tap setup   store a webhook secret and install the background service
+//	gh-run-tap doctor  check the secret, the service and the daemon
+//	gh-run-tap uninstall remove what setup installed
 package main
 
 import (
@@ -20,6 +23,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"syscall"
 	"time"
 
@@ -28,6 +32,7 @@ import (
 	"github.com/bmcreations/gh-run-tap/internal/daemon"
 	"github.com/bmcreations/gh-run-tap/internal/logfile"
 	"github.com/bmcreations/gh-run-tap/internal/mcpchannel"
+	"github.com/bmcreations/gh-run-tap/internal/onboard"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/tapsock"
@@ -53,6 +58,10 @@ const usage = `usage:
   gh-run-tap t3 --thread id --repo owner/name (--sha hex | --pr n | --workflow name)
                 [--ttl-minutes 1440] [--all-states] [--max-messages 20]
                 [--base-dir dir] [--dry-run] [--socket path]
+  gh-run-tap setup [--dry-run] [--non-interactive] [--secret-store keychain|file]
+                   [--no-service] [--port 18470] [--socket path]
+  gh-run-tap doctor [--json] [--socket path]
+  gh-run-tap uninstall [--dry-run] [--non-interactive] [--secret] [--skill]
 `
 
 type hostList []string
@@ -60,25 +69,58 @@ type hostList []string
 func (h *hostList) String() string     { return fmt.Sprint(*h) }
 func (h *hostList) Set(v string) error { *h = append(*h, v); return nil }
 
+// subcommand runs one subcommand with the arguments after its name.
+type subcommand func(args []string, getenv func(string) string, stdout, stderr io.Writer, log *slog.Logger) int
+
+// commands is the command table. doctor's D2 reads its names, so a build
+// without stream, wait or t3 reports them as absent.
+var commands map[string]subcommand
+
+func init() {
+	commands = map[string]subcommand{
+		"serve": func(args []string, getenv func(string) string, _, stderr io.Writer, log *slog.Logger) int {
+			return serve(args, getenv, log, stderr)
+		},
+		"mcp": func(args []string, _ func(string) string, _, stderr io.Writer, log *slog.Logger) int {
+			return runMCP(args, log, stderr)
+		},
+		"version": func(args []string, _ func(string) string, stdout, stderr io.Writer, _ *slog.Logger) int {
+			return printVersion(args, stdout, stderr)
+		},
+		"stream": func(args []string, _ func(string) string, stdout, stderr io.Writer, log *slog.Logger) int {
+			return withSignals(func(ctx context.Context) int { return stream(ctx, args, stdout, stderr, log) })
+		},
+		"wait": func(args []string, _ func(string) string, stdout, stderr io.Writer, log *slog.Logger) int {
+			return withSignals(func(ctx context.Context) int { return waitCmd(ctx, args, stdout, stderr, log) })
+		},
+		"t3": func(args []string, getenv func(string) string, stdout, stderr io.Writer, log *slog.Logger) int {
+			return withSignals(func(ctx context.Context) int { return t3Cmd(ctx, args, getenv, stdout, stderr, log) })
+		},
+		"setup":     onboardCmd(onboard.Setup),
+		"doctor":    onboardCmd(onboard.Doctor),
+		"uninstall": onboardCmd(onboard.Uninstall),
+	}
+}
+
+func commandNames() []string {
+	names := make([]string, 0, len(commands))
+	for n := range commands {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func run(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
 	log := slog.New(slog.NewTextHandler(stderr, nil))
+	if c, ok := commands[args[0]]; ok {
+		return c(args[1:], getenv, stdout, stderr, log)
+	}
 	switch args[0] {
-	case "serve":
-		return serve(args[1:], getenv, log, stderr)
-	case "mcp":
-		return runMCP(args[1:], log, stderr)
-	case "version":
-		return printVersion(args[1:], stdout, stderr)
-	case "stream":
-		return withSignals(func(ctx context.Context) int { return stream(ctx, args[1:], stdout, stderr, log) })
-	case "wait":
-		return withSignals(func(ctx context.Context) int { return waitCmd(ctx, args[1:], stdout, stderr, log) })
-	case "t3":
-		return withSignals(func(ctx context.Context) int { return t3Cmd(ctx, args[1:], getenv, stdout, stderr, log) })
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0

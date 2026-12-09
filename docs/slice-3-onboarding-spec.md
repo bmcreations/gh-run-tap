@@ -249,7 +249,7 @@ Failure handling:
 
 `~/.gh-run-tap/setup.json`, mode 0600, written to a temp file and renamed. It is `setup`'s memory of what it did (choice 11.10), and `serve` never reads it.
 
-Fields: `v`, `secret_store`, `secret_created`, `service` (kind, unit path, binary path), `public_url`, `allow_hosts`, `tunnel` (kind, `started_by_setup`), `hooks` (scope, target, id, `created`), `skills` (path, sha256). It holds no secret. It can hold a smee URL, hence the mode.
+Fields: `v`, `secret_store`, `secret_created`, `service` (kind, unit path, binary path), `service_skipped` (set by `--no-service`), `public_url`, `allow_hosts`, `tunnel` (kind, `started_by_setup`), `hooks` (scope, target, id, `created`), `skills` (path, sha256). It holds no secret. It can hold a smee URL, hence the mode.
 
 ## 5. `doctor` and `uninstall`
 
@@ -263,12 +263,14 @@ Read-only. It prints one line per check with `ok`, `warn` or `fail` and a fix, a
 | D2 | Commands: which of `stream`, `wait`, `t3` this build has | Never. Informational |
 | D3 | Secret: a source holds one of valid length. Names the source, never the value | No source, or too short. Warns when two sources hold one |
 | D4 | Secret file and directory: owner and modes | A file source with loose modes |
-| D5 | Service: unit present, equal to what `setup` would render, loaded; last exit status | Absent or not loaded. Warns on drift |
+| D5 | Service: unit present, equal to what `setup` would render, loaded; last exit status | Absent or not loaded. A systemd unit that is enabled but not active is named as a possible restart loop. Warns on drift, on a state file it cannot read, and after `--no-service` |
 | D6 | Daemon: the socket answers `hello` and `status` within 2 s | No answer |
 | D7 | Receiver: `started_at`, rejection counters, age of `last_ping_at` and `last_delivery_at` | Never. Warns when no ping has ever arrived |
 | D8 | Public URL: the saved host is among the unit's `--allow-host` values | A saved URL whose host is not allowed |
 | D9 | Skill: the plugin copy or an installed copy exists and matches the embedded file | Never. Warns when absent or edited |
 | D10 | Hooks, with `--remote` only: each recorded hook exists, is active, includes `workflow_run` and has the saved URL | A recorded hook is gone or changed |
+
+After `setup --no-service` the state file records the skip, so D5 warns `skipped (--no-service)` instead of failing. D6 still fails while no daemon answers, and its fix says to start `gh-run-tap serve` yourself. `setup --no-service` therefore exits 1 until a daemon started by hand answers, then 0.
 
 D2 reads the binary's own command table, so `doctor` builds on `main` before PR #4 merges and reports the three commands as absent without failing. D6 uses the Slice 1 `tapsock` client, not `tapclient`. A default run executes 9 checks, and 10 with `--remote`. Each check arrives with the PR that builds what it inspects (section 12): 6 after PR 2, 7 after PR 3, 8 after PR 4 (9 with `--remote`), and all of them after PR 5.
 
@@ -276,11 +278,11 @@ D2 reads the binary's own command table, so `doctor` builds on `main` before PR 
 
 Reverses `setup` from the state file, in this order: hooks, service, skill, secret, state file.
 
-- The service and unit file are removed by default. Hooks, skill and secret each need their flag or a typed confirmation.
+- The service and unit file are removed by default. On Linux a present unit is always disabled, since a unit in a restart loop is enabled but not active. Hooks, skill and secret each need their flag or a typed confirmation.
 - `--hooks` deletes only hooks recorded with `created: true`. An adopted hook is listed and left.
 - A failed hook delete stops the run before the secret is touched, so the hook can still be verified and removed later.
 - A skill file is removed only when its hash matches the recorded one.
-- `--secret` removes a secret that `setup` created. One it did not create needs a typed confirmation, and under `--non-interactive` it is left and reported.
+- `--secret` removes a secret that `setup` created: the store named by `secret_store` when `secret_created` is set. A secret in any other store needs a typed confirmation, and under `--non-interactive` it is left and reported. A store query that fails, such as a locked Keychain, fails the run and leaves the state file as it was.
 - A tunnel that `setup` started is not stopped. `uninstall` prints the command for it, because `tailscale funnel reset` may clear Funnels that `setup` did not start. What it clears is **Open** (M5).
 
 ## 6. Release and distribution
@@ -319,6 +321,8 @@ The three commands reuse slice 2 §7 where the meaning fits.
 | Code | Meaning |
 |---|---|
 | 0 | `setup`: every step that ran succeeded, and `doctor` passed. `doctor`: no failed check. `uninstall`: everything asked for was removed. `--dry-run`: the plan was printed |
+
+A non-interactive `uninstall --secret` that leaves a secret `setup` did not create still exits 0, and its summary names the store it left.
 | 1 | A step or a check failed. The output names it and what was rolled back |
 | 2 | Usage error, including a prompt that `--non-interactive` cannot answer and a stdin that is not a terminal |
 | 130, 143 | SIGINT, SIGTERM |
@@ -485,8 +489,8 @@ Six PRs. PRs 1 to 4 start from `main` and do not need PR #4. PR 5 does.
 |---|---|---|---|
 | 1. Release pipeline | `.goreleaser.yaml`, `release.yml`, `docs/releasing.md`, `gh-run-tap version`, the CI snapshot job, the launcher edits of 6.2 | Choices 11.1, 11.4, 11.5; the tap token secret on this repo | B15, M6 |
 | 2. Secret file, seam, `doctor` | `internal/sysexec`, the file source in `internal/secret`, `doctor` D1 to D4, D6 and D7, the command table D2 reads | Choices 11.2, 11.3 | B1, B4, B16 |
-| 3. `setup` local steps, `uninstall` | S1, S2, S4, S9; unit rendering; `serve --log-file`; the state file; D5; `uninstall` without hooks | PR 2; choices 11.1, 11.3, 11.10 | B2, B3, B5 to B10, B13, B17, M1 to M3 |
-| 4. Tunnel guidance and webhook | S3, S6, S7; `last_ping_hook_id`; D8 and D10; `uninstall --hooks` | PR 3; choice 11.9 | B11, B12, M4 |
+| 3. `setup` local steps, `uninstall` | S1, S2, S4, S9; unit rendering; `serve --log-file`; the state file; D5; `uninstall` without hooks | PR 2; choices 11.1, 11.3, 11.10 | B2, B3, B5 to B10, B13, B17 (log rotation), M1 to M3 |
+| 4. Tunnel guidance and webhook | S3, S6, S7; `last_ping_hook_id`; D8 and D10; `uninstall --hooks` | PR 3; choice 11.9 | B11, B12, B17 (`last_ping_hook_id`), M4 |
 | 5. Skill | `SKILL.md`, `embed.go`, S8, D9, the socket-missing error text, README | **PR #4 merged**; PR 3; choices 11.6, 11.7 | B14, M7 |
 | 6. Tunnel start | S5 for Tailscale Funnel | PR 4; M5 passed; choice 11.8 | B7, M5 |
 
