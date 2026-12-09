@@ -3,6 +3,7 @@
 //
 //	gh-run-tap serve   the shared daemon: webhook receiver plus socket
 //	gh-run-tap mcp     the stdio MCP channel server for one Claude Code session
+//	gh-run-tap version the build's version, commit and date
 package main
 
 import (
@@ -25,9 +26,6 @@ import (
 	"github.com/bmcreations/gh-run-tap/internal/tapsock"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-var version = "dev"
-
 // keychain is the Keychain lookup. Tests replace it so they never read the
 // real Keychain.
 var keychain secret.Lookup = secret.Keychain
@@ -39,6 +37,7 @@ func main() {
 const usage = `usage:
   gh-run-tap serve [--port 18470] [--allow-host host:port]... [--socket path]
   gh-run-tap mcp [--socket path]
+  gh-run-tap version
 `
 
 type hostList []string
@@ -57,6 +56,8 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		return serve(args[1:], getenv, log, stderr)
 	case "mcp":
 		return runMCP(args[1:], log, stderr)
+	case "version":
+		return printVersion(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0

@@ -1,0 +1,39 @@
+name: release
+
+# A vX.Y.Z tag builds gh-run-tap for macOS and Linux, attaches four archives
+# and checksums.txt to a GitHub release, and updates the gh-run-tap formula in
+# bmcreations/homebrew-tap. docs/releasing.md has the steps.
+#
+# This is the only job in the repository that holds a write token:
+# contents: write here, plus HOMEBREW_TAP_TOKEN, which can rewrite every
+# formula in the tap. Actions are pinned by commit SHA for that reason.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # No module cache in the job that holds the write token.
+          cache: false
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
