@@ -7,9 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"time"
 
+	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/t3adapter"
 )
 
@@ -18,7 +18,7 @@ const threadEnv = "GH_RUN_TAP_T3_THREAD"
 
 // lookT3 finds the t3 executable. Tests replace it so they never run the
 // real one.
-var lookT3 = func() (string, error) { return exec.LookPath("t3") }
+var lookT3 = func() (string, error) { return sysexec.LookPath("t3") }
 
 // t3Env is the environment the t3 child starts from. The adapter removes
 // GH_RUN_TAP_SECRET from it.

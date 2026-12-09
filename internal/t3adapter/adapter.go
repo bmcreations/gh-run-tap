@@ -13,7 +13,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
+	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/tapclient"
 )
 
@@ -633,29 +633,16 @@ func preflight(ctx context.Context, c Config) error {
 func run(ctx context.Context, c Config, args []string, stdin string) (int, int) {
 	sctx, cancel := context.WithTimeout(ctx, c.SendTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(sctx, c.T3, args...)
-	cmd.Stdin = strings.NewReader(stdin)
-	cmd.Stdout, cmd.Stderr = nil, nil
-	cmd.Env = c.Env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	cmd.WaitDelay = c.KillGrace
-	err := cmd.Run()
-	if cmd.Process != nil && sctx.Err() != nil {
-		// WaitDelay's SIGKILL reaches only the leader.
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	code, err := sysexec.RunGroup(sctx, sysexec.Cmd{Path: c.T3, Args: args, Stdin: []byte(stdin), Env: c.Env}, c.KillGrace)
 	switch {
 	case ctx.Err() != nil:
 		return sentCancelled, -1
 	case errors.Is(sctx.Err(), context.DeadlineExceeded):
 		return sentTimeout, -1
 	case err != nil:
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return sentFailed, ee.ExitCode()
-		}
 		return sentFailed, -1
+	case code != 0:
+		return sentFailed, code
 	}
 	return sentOK, 0
 }

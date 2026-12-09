@@ -11,7 +11,7 @@ The design and its open questions are in [docs/spec.md](docs/spec.md) and [docs/
 
 ## Status
 
-Built: the daemon, the MCP channel adapter with plugin packaging, `stream`, `wait` and `t3`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts, launchd and auto-start, and secret rotation. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
+Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version` and the release pipeline. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts, launchd and auto-start, and secret rotation. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
 
 ## Install
 
