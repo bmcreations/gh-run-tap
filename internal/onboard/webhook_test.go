@@ -233,13 +233,15 @@ func TestHookList(t *testing.T) {
 		adopt int64 // 0: a new hook is created
 		pages int
 		fail  bool
+		// refused: GitHub answers the create with 422 (fakeGH.reply).
+		refused bool
 	}{
 		{name: "no hooks", pages: 1},
 		{name: "same URL with workflow_run", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"workflow_run"}, URL: hookURL}}, adopt: 9, pages: 1},
 		{name: "same URL with *", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"*"}, URL: hookURL}}, adopt: 9, pages: 1},
 		{name: "same URL other spelling", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"push", "workflow_run"}, URL: "https://HOOKS.example.com:443/webhook"}}, adopt: 9, pages: 1},
 		{name: "same URL other events only", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"push"}, URL: hookURL}}, pages: 1},
-		{name: "same URL inactive", hooks: []fakeHook{{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL}}, pages: 1},
+		{name: "same URL inactive", hooks: []fakeHook{{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL}}, pages: 1, refused: true},
 		{name: "same URL form content", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"workflow_run"}, URL: hookURL, ContentType: "form"}}, pages: 1},
 		{name: "other URL with workflow_run", hooks: []fakeHook{{ID: 9, Active: true, Events: []string{"workflow_run"}, URL: other}}, pages: 1},
 		{name: "two matches adopt the lower id", hooks: []fakeHook{
@@ -256,7 +258,7 @@ func TestHookList(t *testing.T) {
 				h.sys.gh.add("repos/o/r", fh)
 			}
 			code := h.setup("--non-interactive", "--repo", "o/r")
-			if tc.fail != (code != ExitOK) {
+			if (tc.fail || tc.refused) != (code != ExitOK) {
 				t.Fatalf("exit %d\n%s", code, h.output())
 			}
 			gets := h.ghAPI("GET")
@@ -282,6 +284,10 @@ func TestHookList(t *testing.T) {
 				}
 				if !strings.Contains(h.output(), "more than 300 hooks") {
 					t.Errorf("output:\n%s", h.output())
+				}
+			case tc.refused:
+				if len(creates) != 1 || len(st.Hooks) != 0 {
+					t.Errorf("created %d, recorded %+v", len(creates), st.Hooks)
 				}
 			case tc.adopt != 0:
 				want := []HookState{{Scope: "repo", Target: "o/r", ID: tc.adopt, Created: false}}
@@ -488,6 +494,151 @@ func TestHookPruneOtherURL(t *testing.T) {
 		t.Errorf("%d hooks on GitHub", n)
 	}
 	if hs := h.state().Hooks; len(hs) != 2 || hs[0].ID != old {
+		t.Errorf("hooks = %+v", hs)
+	}
+}
+
+// remoteD10 is doctor --remote's D10.
+func remoteD10(t *testing.T, h *harness) Check {
+	t.Helper()
+	return check(t, runDoctor(context.Background(), h.env, doctorOpts{remote: true}), "D10")
+}
+
+// adoptHook puts an adoptable hook 5 on o/r and runs setup, which adopts it.
+func adoptHook(t *testing.T) (*harness, *fakeHook) {
+	t.Helper()
+	h := withURL(t)
+	fh := h.sys.gh.add("repos/o/r", fakeHook{ID: 5, Active: true, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	if want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: 5}}; !reflect.DeepEqual(h.state().Hooks, want) {
+		t.Fatalf("hooks = %+v, want %+v", h.state().Hooks, want)
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.sys.reset()
+	return h, fh
+}
+
+// An adopted hook repointed to another URL: a re-run drops its record,
+// leaves the hook on GitHub, and creates one for the saved URL, after
+// which D10 passes.
+func TestHookRerunAdoptedRepointed(t *testing.T) {
+	h, fh := adoptHook(t)
+	fh.URL = "https://else.example.com/webhook"
+	if c := remoteD10(t, h); c.Status != StatusFail {
+		t.Fatalf("D10 before the re-run = %s %q", c.Status, c.Detail)
+	}
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	if !strings.Contains(h.output(), "hook 5, which setup adopted, posts to another URL than https://hooks.example.com/webhook; dropped its record and left the hook on GitHub") {
+		t.Errorf("output:\n%s", h.output())
+	}
+	if len(h.ghAPI("DELETE")) != 0 || len(h.ghAPI("PATCH")) != 0 {
+		t.Errorf("hook 5 changed: %v", h.callNames())
+	}
+	hs := h.state().Hooks
+	if len(hs) != 1 || hs[0].ID == 5 || !hs[0].Created {
+		t.Errorf("hooks = %+v", hs)
+	}
+	if n := len(h.sys.gh.hooks["repos/o/r"]); n != 2 {
+		t.Errorf("%d hooks on GitHub", n)
+	}
+	if c := remoteD10(t, h); c.Status != StatusOK {
+		t.Errorf("D10 after the re-run = %s %q", c.Status, c.Detail)
+	}
+}
+
+// An adopted hook that was deactivated: D10 names the reactivate command;
+// a dry run only plans the drop; a re-run drops the record, gets GitHub's
+// 422 on the create and names hook 5 with both commands, after which D10
+// passes. Reactivating hook 5 lets the next run adopt it again.
+func TestHookRerunAdoptedInactive(t *testing.T) {
+	h, fh := adoptHook(t)
+	fh.Active = false
+	patch := "gh api --hostname github.com --method PATCH repos/o/r/hooks/5 -F active=true"
+	del := "gh api --hostname github.com --method DELETE repos/o/r/hooks/5"
+	c := remoteD10(t, h)
+	if c.Status != StatusFail {
+		t.Fatalf("D10 before the re-run = %s %q", c.Status, c.Detail)
+	}
+	if !strings.Contains(c.Fix, patch) {
+		t.Errorf("D10 fix = %q, want %q", c.Fix, patch)
+	}
+
+	if code := h.setup("--dry-run", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("dry run: exit %d\n%s", code, h.output())
+	}
+	if !strings.Contains(h.output(), "hook 5, which setup adopted, is inactive; would drop its record") {
+		t.Errorf("dry run:\n%s", h.output())
+	}
+	if want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: 5}}; !reflect.DeepEqual(h.state().Hooks, want) {
+		t.Errorf("dry run wrote state: %+v", h.state().Hooks)
+	}
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.sys.reset()
+
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	for _, w := range []string{
+		"hook 5, which setup adopted, is inactive; dropped its record and left the hook on GitHub",
+		"Hook already exists on this repository",
+		"hook 5 already posts workflow_run to https://hooks.example.com/webhook but is inactive",
+		patch, del,
+	} {
+		if !strings.Contains(h.output(), w) {
+			t.Errorf("want %q in:\n%s", w, h.output())
+		}
+	}
+	if len(h.ghAPI("DELETE")) != 0 || len(h.ghAPI("PATCH")) != 0 {
+		t.Errorf("hook 5 changed: %v", h.callNames())
+	}
+	if hs := h.state().Hooks; len(hs) != 0 {
+		t.Errorf("hooks = %+v", hs)
+	}
+	if c := remoteD10(t, h); c.Status != StatusOK {
+		t.Errorf("D10 after the re-run = %s %q", c.Status, c.Detail)
+	}
+
+	fh.Active = true
+	h.stdout.Reset()
+	h.stderr.Reset()
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup after reactivating: exit %d\n%s", code, h.output())
+	}
+	if want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: 5}}; !reflect.DeepEqual(h.state().Hooks, want) {
+		t.Errorf("hooks = %+v, want %+v", h.state().Hooks, want)
+	}
+	if c := remoteD10(t, h); c.Status != StatusOK {
+		t.Errorf("D10 after reactivating = %s %q", c.Status, c.Detail)
+	}
+}
+
+// GitHub refuses a hook on a URL an inactive hook holds. setup prints
+// GitHub's message, then the inactive hook's id with the commands that
+// reactivate or delete it, and records nothing.
+func TestHookCreateRefusedByInactive(t *testing.T) {
+	h := withURL(t)
+	h.sys.gh.add("repos/o/r", fakeHook{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("exit %d\n%s", code, h.output())
+	}
+	for _, w := range []string{
+		"GitHub refused the hook (HTTP 422): Validation Failed: Hook already exists on this repository",
+		"hook 9 already posts workflow_run to https://hooks.example.com/webhook but is inactive: reactivate it with gh api --hostname github.com --method PATCH repos/o/r/hooks/9 -F active=true and run setup again to adopt it, or delete it with gh api --hostname github.com --method DELETE repos/o/r/hooks/9 and run setup again to create one",
+	} {
+		if !strings.Contains(h.output(), w) {
+			t.Errorf("want %q in:\n%s", w, h.output())
+		}
+	}
+	if len(h.ghAPI("DELETE")) != 0 || len(h.ghAPI("PATCH")) != 0 || len(h.sys.gh.hooks["repos/o/r"]) != 1 {
+		t.Errorf("hook 9 changed: %v", h.callNames())
+	}
+	if hs := h.state().Hooks; len(hs) != 0 {
 		t.Errorf("hooks = %+v", hs)
 	}
 }

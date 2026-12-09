@@ -261,6 +261,11 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 	id, created := adopt, false
 	if adopt == 0 {
 		if id, err = g.createHook(ctx, t, url, secret); err != nil {
+			var refused refusedError
+			if hint := refusedHint(t, url, hs); errors.As(err, &refused) && hint != "" {
+				s.hookFail("webhooks: %s failed: %v; %s", t, err, hint)
+				return ExitOK
+			}
 			s.hookFail("webhooks: %s failed: %v", t, err)
 			return ExitOK
 		}
@@ -325,15 +330,19 @@ func (s *setupRun) rollbackHook(g gh, t target, id int64, url string) string {
 
 // pruneHooks compares the records for t with its hook list. A record whose
 // hook the list does not hold is dropped: the list read, so the hook is
-// gone. A hook an earlier run created that no longer posts to url is
-// reported and left, since another tool may still use it; only its delete
-// command is printed. A dry run reports the drop and writes nothing.
+// gone. A hook an earlier run adopted that is no longer adoptable at url
+// (deactivated, or repointed) loses its record and stays on GitHub, since
+// setup did not create it; the steps after this one then create or adopt
+// a hook that matches. A hook an earlier run created that no longer posts
+// to url is reported and left, since another tool may still use it; only
+// its delete command is printed. A dry run reports the drops and writes
+// nothing.
 func (s *setupRun) pruneHooks(g gh, t target, url string, hs []hook) {
 	listed := map[int64]hook{}
 	for _, h := range hs {
 		listed[h.ID] = h
 	}
-	var gone []int64
+	var gone, stale []int64
 	for _, r := range s.st.Hooks {
 		if r.Scope != t.scope || !strings.EqualFold(r.Target, t.name) {
 			continue
@@ -342,22 +351,34 @@ func (s *setupRun) pruneHooks(g gh, t target, url string, hs []hook) {
 		switch {
 		case !ok:
 			gone = append(gone, r.ID)
+		case !r.Created && !h.adoptable(url):
+			stale = append(stale, r.ID)
+			why := strings.Join(h.problems(url), ", ")
+			if s.o.dryRun {
+				s.plan("webhooks: %s: hook %d, which setup adopted, %s; would drop its record", t, r.ID, why)
+				continue
+			}
+			s.note("webhooks: %s: hook %d, which setup adopted, %s; dropped its record and left the hook on GitHub", t, r.ID, why)
 		case r.Created && !sameURL(h.Config.URL, url):
 			s.note("webhooks: %s: hook %d, which setup created, posts to another URL than %s; left on GitHub. Delete it with %s",
 				t, r.ID, displayURL(url), deleteHint(t, r.ID))
 		}
 	}
-	if len(gone) == 0 {
+	if len(gone) == 0 && len(stale) == 0 {
 		return
 	}
 	if s.o.dryRun {
-		s.plan("webhooks: %s: hooks %s are recorded but no longer on GitHub; would drop their records", t, joinIDs(gone))
+		if len(gone) > 0 {
+			s.plan("webhooks: %s: hooks %s are recorded but no longer on GitHub; would drop their records", t, joinIDs(gone))
+		}
 		return
 	}
-	for _, id := range gone {
+	for _, id := range append(gone, stale...) {
 		s.dropHook(t, id)
 	}
-	s.note("webhooks: %s: hooks %s are recorded but no longer on GitHub; dropped their records", t, joinIDs(gone))
+	if len(gone) > 0 {
+		s.note("webhooks: %s: hooks %s are recorded but no longer on GitHub; dropped their records", t, joinIDs(gone))
+	}
 	if err := s.saveState(); err != nil {
 		s.e.logf("gh-run-tap setup: %v", err)
 	}

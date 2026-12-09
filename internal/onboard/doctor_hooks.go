@@ -153,7 +153,14 @@ func (d *doctor) checkHook(ctx context.Context, g gh, t target, rec HookState) (
 	if len(bad) == 0 {
 		return "", StatusOK, ""
 	}
-	fix = fmt.Sprintf("run gh-run-tap setup %s to create a hook that matches", setupFlag(t))
+	// An adopted record: setup drops it and creates or adopts a hook that
+	// matches. GitHub refuses a new hook on a URL an inactive hook holds,
+	// so an inactive one needs reactivating or deleting first.
+	fix = fmt.Sprintf("run gh-run-tap setup %s, which drops the record of hook %d (setup did not create it, so it stays on GitHub) and creates or adopts a hook that matches", setupFlag(t), rec.ID)
+	if h.onlyInactive(d.st.PublicURL) {
+		fix = fmt.Sprintf("reactivate hook %d with %s, or delete it with %s; then run gh-run-tap setup %s",
+			rec.ID, reactivateHint(t, rec.ID), deleteHint(t, rec.ID), setupFlag(t))
+	}
 	if rec.Created {
 		fix = fmt.Sprintf("delete hook %d with %s, then run gh-run-tap setup %s", rec.ID, deleteHint(t, rec.ID), setupFlag(t))
 	}

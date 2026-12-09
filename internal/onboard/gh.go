@@ -213,6 +213,30 @@ func (h hook) workflowRun() bool {
 	return false
 }
 
+// problems lists why h is not adoptable at publicURL, one phrase each.
+func (h hook) problems(publicURL string) []string {
+	var bad []string
+	if !sameURL(h.Config.URL, publicURL) {
+		bad = append(bad, "posts to another URL than "+displayURL(publicURL))
+	}
+	if !h.Active {
+		bad = append(bad, "is inactive")
+	}
+	if h.Config.ContentType != "json" {
+		bad = append(bad, "does not send JSON")
+	}
+	if !h.workflowRun() {
+		bad = append(bad, "does not include workflow_run")
+	}
+	return bad
+}
+
+// onlyInactive reports whether reactivating h would make it adoptable.
+func (h hook) onlyInactive(publicURL string) bool {
+	h.Active = true
+	return h.adoptable(publicURL)
+}
+
 // hookBody is the create body of section 4.6, field for field.
 type hookBody struct {
 	Name   string     `json:"name"`
@@ -311,6 +335,38 @@ func deleteHint(t target, id int64) string {
 	return fmt.Sprintf("gh api --hostname %s --method DELETE %s", GHHost, hookPath(t, id))
 }
 
+// reactivateHint is the command that turns hook id back on. setup only
+// prints it: the hook is not one setup created.
+func reactivateHint(t target, id int64) string {
+	return fmt.Sprintf("gh api --hostname %s --method PATCH %s -F active=true", GHHost, hookPath(t, id))
+}
+
+// refusedError is a 422 on create. GitHub sends it for a hook on a URL an
+// inactive hook already holds; its other causes are not documented.
+type refusedError struct{ msg string }
+
+func (e refusedError) Error() string { return "GitHub refused the hook (HTTP 422): " + e.msg }
+
+// refusedHint names the hooks in hs that post workflow_run to publicURL
+// but are not adoptable, the likely cause of a 422, with the commands that
+// fix each. It is empty when there are none.
+func refusedHint(t target, publicURL string, hs []hook) string {
+	var out []string
+	for _, h := range hs {
+		if h.ID <= 0 || !sameURL(h.Config.URL, publicURL) || !h.workflowRun() || h.adoptable(publicURL) {
+			continue
+		}
+		head := fmt.Sprintf("hook %d already posts workflow_run to %s but %s", h.ID, displayURL(publicURL), strings.Join(h.problems(publicURL), ", "))
+		if h.onlyInactive(publicURL) {
+			out = append(out, fmt.Sprintf("%s: reactivate it with %s and run setup again to adopt it, or delete it with %s and run setup again to create one",
+				head, reactivateHint(t, h.ID), deleteHint(t, h.ID)))
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s: delete it with %s and run setup again to create one", head, deleteHint(t, h.ID)))
+	}
+	return strings.Join(out, "; ")
+}
+
 // classify picks the hook to adopt: the lowest id among adoptable hooks.
 // others are the remaining adoptable ones, and unusable the hooks with
 // this URL and workflow_run that are inactive or not JSON; both are
@@ -347,7 +403,7 @@ func (g gh) createHook(ctx context.Context, t target, publicURL, secret string) 
 	case r.status == 404:
 		return 0, errors.New(permissionHelp(t))
 	case r.status == 422:
-		return 0, fmt.Errorf("GitHub refused the hook (HTTP 422): %s", r.message(publicURL))
+		return 0, refusedError{r.message(publicURL)}
 	case !r.ok():
 		return 0, fmt.Errorf("creating the hook: HTTP %d: %s", r.status, r.message(publicURL))
 	}

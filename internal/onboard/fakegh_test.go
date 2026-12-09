@@ -192,6 +192,17 @@ func (g *fakeGH) reply(c sysexec.Cmd) sysexec.Result {
 			t.Errorf("create body: %v", err)
 			return include(400, map[string]string{"message": "Problems parsing JSON"})
 		}
+		// GitHub refuses a second hook on a URL an inactive hook already
+		// holds. Which other cases it refuses is unchecked (M4).
+		for _, old := range g.hooks[target] {
+			if !old.Active && sameURL(old.URL, b.Config.URL) {
+				return include(422, map[string]any{
+					"message":           "Validation Failed",
+					"errors":            []any{map[string]string{"resource": "Hook", "code": "custom", "message": "Hook already exists on this repository"}},
+					"documentation_url": "https://docs.github.com/rest/repos/webhooks#create-a-repository-webhook",
+				})
+			}
+		}
 		h := g.add(target, fakeHook{Active: b.Active, Events: b.Events, URL: b.Config.URL, Secret: b.Config.Secret})
 		return include(201, g.view(h))
 	case len(rest) == 1 || (len(rest) == 2 && rest[1] == "pings"):
