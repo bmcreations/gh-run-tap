@@ -484,8 +484,25 @@ func TestRefusedSubscribeLeavesNoSub(t *testing.T) {
 
 	s1.Close()
 	startDaemon(t, path)
-	l, _ := p.call("list", map[string]any{})
-	if subs := l.Structured["subscriptions"].([]any); len(subs) != 0 {
+	// The adapter learns the old daemon is gone only when its reader sees
+	// EOF. A list sent before that goes out on the dead connection and
+	// fails, so call list until it reaches the new daemon.
+	var l toolResult
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l, _ = p.call("list", map[string]any{})
+		if !l.IsError {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("list after the daemon restart still fails: %+v", l.Content)
+		}
+	}
+	subs, ok := l.Structured["subscriptions"].([]any)
+	if !ok {
+		t.Fatalf("list after the daemon restart = %+v, want a subscriptions array", l)
+	}
+	if len(subs) != 0 {
 		t.Errorf("subscriptions = %v", subs)
 	}
 	p.none()
