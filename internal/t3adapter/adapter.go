@@ -256,7 +256,7 @@ func Run(ctx context.Context, c Config) int {
 			return ExitInterrupted
 		}
 		if errors.Is(err, tapclient.ErrUnreachable) {
-			log.Error("daemon unreachable; start it with gh-run-tap serve")
+			log.Error("daemon unreachable; run gh-run-tap setup, or start it with gh-run-tap serve")
 			return ExitUnreachable
 		}
 		log.Error("daemon refused the connection", "err", tapclient.ErrText(err))
@@ -278,7 +278,7 @@ func Run(ctx context.Context, c Config) int {
 		case ctx.Err() != nil:
 			return ExitInterrupted
 		case errors.Is(err, tapclient.ErrUnreachable):
-			log.Error("daemon unreachable; start it with gh-run-tap serve")
+			log.Error("daemon unreachable; run gh-run-tap setup, or start it with gh-run-tap serve")
 			return ExitUnreachable
 		default:
 			log.Error("subscribe refused", "err", tapclient.ErrText(err))

@@ -139,7 +139,7 @@ func (a *Adapter) Wrap(t mcp.Transport) mcp.Transport {
 func nextBackoff(d, max time.Duration) time.Duration { return tapclient.NextBackoff(d, max) }
 
 // errNoDaemon is what every tool returns while the socket is unreachable.
-var errNoDaemon = errors.New("the gh-run-tap daemon is not running or its socket is unreachable; start it with `gh-run-tap serve`")
+var errNoDaemon = errors.New("the gh-run-tap daemon is not running or its socket is unreachable; run `gh-run-tap setup` in a terminal, or start it with `gh-run-tap serve`")
 
 // channelHandler turns the session's public subscriptions into channel
 // messages.
