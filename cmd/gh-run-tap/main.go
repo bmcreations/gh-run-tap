@@ -135,6 +135,11 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 	if err != nil {
 		return fail(err)
 	}
+	// Catch signals before the socket exists, so a SIGTERM sent as soon as
+	// it appears shuts down cleanly instead of killing the process.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
 	d, err := daemon.Start(daemon.Config{
 		Secret: s, Port: *port, AllowHosts: hosts, SocketPath: *sock, Logger: log,
 	})
@@ -142,9 +147,6 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 		return fail(err)
 	}
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigs)
 	code := 0
 	select {
 	case sig := <-sigs:
