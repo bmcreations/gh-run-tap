@@ -98,6 +98,10 @@ func (s *setupRun) checkTargets() int {
 		return -1
 	}
 	u := s.o.publicURL
+	if u == "" && s.o.startTunnel != "" {
+		// The Funnel's URL, read in S1, is never a trial URL.
+		return -1
+	}
 	if u == "" {
 		u = s.st.PublicURL
 	}

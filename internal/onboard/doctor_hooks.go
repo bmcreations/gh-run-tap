@@ -9,8 +9,21 @@ import (
 	"strings"
 )
 
-// D8: the saved public URL's host is among the unit's --allow-host values.
-func (d *doctor) publicURL() Check {
+// D8: the saved public URL's host is among the unit's --allow-host values,
+// and a Funnel setup recorded still serves /webhook.
+func (d *doctor) publicURL(ctx context.Context) Check {
+	c := d.publicURLHost()
+	if c.Status != StatusOK {
+		return c
+	}
+	if why := d.funnelMissing(ctx); why != "" {
+		c.Status, c.Detail = StatusWarn, c.Detail+"; "+why
+		c.Fix = "run gh-run-tap setup --start-tunnel tailscale"
+	}
+	return c
+}
+
+func (d *doctor) publicURLHost() Check {
 	c := Check{ID: "D8", Name: "public URL"}
 	u := d.st.PublicURL
 	if u == "" {

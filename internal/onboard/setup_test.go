@@ -308,20 +308,19 @@ func TestSetupDryRun(t *testing.T) {
 	}
 }
 
-// B7: a piped stdin without --non-interactive is a usage error, and the
-// flags of later steps parse but are refused.
+// B7: a piped stdin without --non-interactive is a usage error, as is a
+// bad flag value.
 func TestSetupUsage(t *testing.T) {
 	h := newHarness(t, "linux")
 	if code := h.setup(); code != ExitUsage {
 		t.Errorf("piped stdin: exit %d", code)
 	}
-	refused := map[string]bool{"--start-tunnel": true}
 	many := []string{}
 	for i := 0; i < MaxTargets+1; i++ {
 		many = append(many, "--repo", fmt.Sprintf("o/r%d", i))
 	}
 	for _, args := range [][]string{
-		{"--start-tunnel", "tailscale"},
+		{"--start-tunnel", "cloudflared"},
 		{"--skill-dir", "rel/skills"},
 		{"--secret-store", "vault"},
 		{"--port", "0"},
@@ -345,8 +344,8 @@ func TestSetupUsage(t *testing.T) {
 		if code != ExitUsage {
 			t.Errorf("%q: exit %d", args, code)
 		}
-		if got := strings.Contains(h.stderr.String(), "not available in this build"); got != refused[args[0]] {
-			t.Errorf("%q: stderr %q", args, h.stderr)
+		if h.stderr.Len() == 0 {
+			t.Errorf("%q: no message", args)
 		}
 	}
 	h2 := newHarness(t, "linux")

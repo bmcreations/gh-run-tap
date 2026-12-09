@@ -186,7 +186,7 @@ func replaceAllowHost(hosts []string, old, new string) ([]string, error) {
 }
 
 // tunnelGuide prints the commands of section 4.5 for each tunnel tool on
-// PATH. setup starts none of them.
+// PATH. setup itself starts only a Tailscale Funnel, with --start-tunnel.
 func tunnelGuide(e *Env, w io.Writer, port int) {
 	type tool struct{ name, cmds string }
 	p := fmt.Sprint(port)
@@ -200,8 +200,9 @@ func tunnelGuide(e *Env, w io.Writer, port int) {
 			"  quick tunnel (new host on every run, a trial URL):\n" +
 			"    cloudflared tunnel --url http://localhost:" + p + "\n" +
 			"    public URL: https://<random>.trycloudflare.com/webhook\n"},
-		{"tailscale", "  Funnel (publishes the port to the internet):\n" +
-			"    tailscale funnel --bg " + p + "\n" +
+		{"tailscale", "  Funnel on port 443, /webhook only:\n" +
+			"    gh-run-tap setup --start-tunnel tailscale\n" +
+			"    or: tailscale funnel --bg --https=443 --set-path=/webhook http://127.0.0.1:" + p + "/webhook\n" +
 			"    public URL: https://<machine>.<tailnet>.ts.net/webhook\n"},
 		{"smee", "  smee channel (a trial URL; the channel URL is a credential):\n" +
 			"    smee --url <channel URL> --target http://127.0.0.1:" + p + "/webhook\n" +
@@ -215,7 +216,7 @@ func tunnelGuide(e *Env, w io.Writer, port int) {
 			continue
 		}
 		if !found {
-			fmt.Fprintln(w, "GitHub needs a public HTTPS URL that reaches the daemon. setup starts no tunnel; run one of these yourself:")
+			fmt.Fprintln(w, "GitHub needs a public HTTPS URL that reaches the daemon. setup starts only a Tailscale Funnel, and only with --start-tunnel tailscale; otherwise run one of these yourself:")
 			found = true
 		}
 		fmt.Fprintf(w, "%s:\n%s", t.name, t.cmds)

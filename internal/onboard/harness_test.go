@@ -49,8 +49,9 @@ type call struct {
 
 func (c call) String() string { return filepath.Base(c.cmd.Path) + " " + strings.Join(c.cmd.Args, " ") }
 
-// fakeSys models security, launchctl, systemctl and gh (fakeGH). Any
-// other program fails the test: no test may reach GitHub or a tunnel.
+// fakeSys models security, launchctl, systemctl, gh (fakeGH) and
+// tailscale (fakeTS). Any other program fails the test: no test may reach
+// GitHub or a real tunnel.
 type fakeSys struct {
 	t   *testing.T
 	h   *harness
@@ -90,18 +91,33 @@ type fakeSys struct {
 	onRun func(c sysexec.Cmd)
 
 	gh *fakeGH
+	ts *fakeTS
 }
 
 func (f *fakeSys) Run(ctx context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+	// No command may reset anything: tailscale reset clears every serve
+	// and Funnel config on the node, not only setup's.
+	for _, a := range c.Args {
+		if strings.Contains(a, "reset") {
+			f.t.Errorf("argv contains reset: %s %q", c.Path, c.Args)
+		}
+	}
 	f.mu.Lock()
-	res := f.reply(c)
+	var res sysexec.Result
+	var err error
+	if c.Path == tsBin && f.ts != nil && f.ts.hangs(c) {
+		// A real hang ends at runWithin's deadline; skip the wait.
+		res, err = sysexec.Result{ExitCode: -1}, context.DeadlineExceeded
+	} else {
+		res = f.reply(c)
+	}
 	f.log = append(f.log, call{cmd: c, res: res})
 	hook := f.onRun
 	f.mu.Unlock()
 	if hook != nil {
 		hook(c)
 	}
-	return res, nil
+	return res, err
 }
 
 func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
@@ -109,6 +125,12 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 	switch c.Path {
 	case ghBin:
 		return f.gh.reply(c)
+	case tsBin:
+		if f.ts != nil {
+			if res, ok := f.ts.reply(c); ok {
+				return res
+			}
+		}
 	case secret.SecurityPath:
 		switch {
 		case len(a) > 0 && a[0] == "find-generic-password":
@@ -242,6 +264,8 @@ func mutating(c sysexec.Cmd) bool {
 		return !(len(a) > 0 && a[0] == "print")
 	case ghBin:
 		return len(a) > 4 && a[0] == "api" && a[4] != "GET"
+	case tsBin:
+		return !tsRead(c)
 	}
 	s := strings.Join(a, " ")
 	return !(strings.HasPrefix(s, "--user is-active ") || strings.HasPrefix(s, "--user show "))
@@ -249,10 +273,13 @@ func mutating(c sysexec.Cmd) bool {
 
 // readOnly reports whether c is on the dry-run probe list of section 4.1:
 // the Keychain existence query without -w, launchctl print, systemctl
-// --user is-active and the gh hook list GET.
+// --user is-active, the gh hook list GET and tailscale status --json and
+// serve status --json.
 func readOnly(c sysexec.Cmd) bool {
 	a := c.Args
 	switch c.Path {
+	case tsBin:
+		return tsRead(c)
 	case ghBin:
 		return len(a) == 7 && a[0] == "api" && a[4] == "GET" && strings.HasSuffix(strings.SplitN(a[6], "?", 2)[0], "/hooks")
 	case secret.SecurityPath:
@@ -275,6 +302,8 @@ type harness struct {
 	stderr *bytes.Buffer
 	// noGH takes gh off the PATH.
 	noGH bool
+	// tailscale puts tailscale on the PATH; withTailscale sets it.
+	tailscale bool
 	// leakURL, when set, is a URL that may appear only in the state file
 	// and in gh input and output (a smee channel).
 	leakURL string
@@ -326,6 +355,10 @@ func newHarness(t *testing.T, goos string) *harness {
 			case "gh":
 				if !h.noGH {
 					return ghBin, nil
+				}
+			case "tailscale":
+				if h.tailscale {
+					return tsBin, nil
 				}
 			}
 			return "", errors.New("not found")
