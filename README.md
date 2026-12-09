@@ -1,0 +1,38 @@
+# gh-run-tap
+
+gh-run-tap pushes GitHub Actions `workflow_run` state changes into a running agent session, so the agent hears when a run is requested, starts and finishes instead of polling `gh run`. GitHub sends the webhook through a tunnel to a local daemon, `gh-run-tap serve`. The daemon verifies it, keeps the latest state of each run in memory and fans it out over a Unix socket to adapters. The first adapter, `gh-run-tap mcp`, is a Claude Code channel server. The design and its open questions are in [docs/spec.md](docs/spec.md).
+
+## Status
+
+Slice 1 is in progress: the daemon and the MCP channel adapter, with plugin packaging. Not built yet: the `stream` and `t3` commands, the `wait` tool, persistence across restarts, launchd and auto-start, and secret rotation. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
+
+## Build and test
+
+Go 1.27 or later.
+
+```sh
+go build ./cmd/gh-run-tap
+go test -race ./...
+go vet ./...
+```
+
+The tests use Unix sockets under `/tmp`, HTTP servers on a free loopback port, and a synthetic secret. They never read the Keychain.
+
+## Running
+
+`serve` reads the webhook secret from `GH_RUN_TAP_SECRET`, or else from the login Keychain item with service `gh-run-tap` and account `webhook-secret`. It refuses to start without one, or with one under 32 characters.
+
+```sh
+security add-generic-password -s gh-run-tap -a webhook-secret -w   # prompts for the value
+gh-run-tap serve [--port 18470] [--allow-host <tunnel hostname>] [--socket ~/.gh-run-tap/tap.sock]
+```
+
+The receiver listens on `127.0.0.1:18470` at `/webhook` and accepts only `127.0.0.1:<port>` and `localhost:<port>` as `Host` unless `--allow-host` adds one. The socket is `~/.gh-run-tap/tap.sock`, mode 0600 in a 0700 directory. The daemon refuses to start if that directory already exists with group or other permissions, and an flock on `tap.sock.lock` keeps a second daemon off the same socket.
+
+To load the channel in an interactive Claude Code session, add `gh-run-tap mcp` as an MCP server named `gh-run-tap` and start Claude Code with `--dangerously-load-development-channels server:gh-run-tap` (spec section 5). The plugin in `plugins/gh-run-tap` is the route for sessions started with `-p` or the Agent SDK, which ignore that flag: it needs a managed settings file that allows the plugin's channel and `--channels plugin:gh-run-tap@gh-run-tap`, and that combination has not been tested yet (spec section 11, item 7). The plugin's launcher looks for `gh-run-tap` in `GH_RUN_TAP_BIN`, `PATH`, `~/.local/bin`, `~/go/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+
+Tunnel recipes (smee-client, cloudflared, Tailscale Funnel) come after the live tests in section 11 of the spec, since whether each tunnel passes the body byte-identical, and which `Host` it sends, is not yet known.
+
+## Licence
+
+MIT. The `workflow_run` test fixtures in `internal/testdata/octokit` come from octokit/webhooks under its MIT licence; see the `LICENSE` and `SOURCE.md` files there.
