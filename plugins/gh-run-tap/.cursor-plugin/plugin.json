@@ -8,10 +8,5 @@
   "homepage": "https://github.com/bmcreations/gh-run-tap",
   "repository": "https://github.com/bmcreations/gh-run-tap",
   "license": "MIT",
-  "keywords": ["github-actions", "ci", "webhooks", "mcp"],
-  "mcpServers": {
-    "gh-run-tap": {
-      "command": "${CURSOR_PLUGIN_ROOT}/scripts/gh-run-tap-mcp"
-    }
-  }
+  "keywords": ["github-actions", "ci", "webhooks", "mcp"]
 }

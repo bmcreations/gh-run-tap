@@ -67,10 +67,13 @@ func TestManifestsAgree(t *testing.T) {
 	var claudePlugin, cursorPlugin plugin
 	readJSON(t, "plugins/gh-run-tap/.claude-plugin/plugin.json", &claudePlugin)
 	readJSON(t, "plugins/gh-run-tap/.cursor-plugin/plugin.json", &cursorPlugin)
-	var mcp struct {
+	// Claude Code reads .mcp.json at the plugin root; Cursor's plugin docs
+	// document mcp.json, without the dot, and no inline mcpServers field.
+	var mcp, cursorMCP struct {
 		MCPServers map[string]mcpServer `json:"mcpServers"`
 	}
 	readJSON(t, "plugins/gh-run-tap/.mcp.json", &mcp)
+	readJSON(t, "plugins/gh-run-tap/mcp.json", &cursorMCP)
 	var server map[string]any
 	readJSON(t, "server.json", &server)
 
@@ -119,8 +122,11 @@ func TestManifestsAgree(t *testing.T) {
 	if got := mcp.MCPServers[pluginName].Command; got != "${CLAUDE_PLUGIN_ROOT}/"+launcher {
 		t.Errorf(".mcp.json command = %q", got)
 	}
-	if got := cursorPlugin.MCPServers[pluginName].Command; got != "${CURSOR_PLUGIN_ROOT}/"+launcher {
-		t.Errorf("cursor plugin.json command = %q", got)
+	if got := cursorMCP.MCPServers[pluginName].Command; got != "${CURSOR_PLUGIN_ROOT}/"+launcher {
+		t.Errorf("mcp.json command = %q", got)
+	}
+	if cursorPlugin.MCPServers != nil {
+		t.Error("cursor plugin.json has an inline mcpServers field; the server belongs in mcp.json")
 	}
 	fi, err := os.Stat(filepath.Join("plugins", pluginName, launcher))
 	if err != nil || fi.Mode().Perm()&0o111 == 0 {
