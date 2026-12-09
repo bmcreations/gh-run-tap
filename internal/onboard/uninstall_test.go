@@ -164,11 +164,8 @@ func TestUninstallDryRun(t *testing.T) {
 
 func TestUninstallUsage(t *testing.T) {
 	h := newHarness(t, "linux")
-	if code := h.uninstall("--non-interactive", "--hooks"); code != ExitUsage {
-		t.Errorf("--hooks: exit %d", code)
-	}
-	if !strings.Contains(h.stderr.String(), "not available in this build") {
-		t.Errorf("stderr: %s", h.stderr)
+	if code := h.uninstall("--non-interactive", "--bogus"); code != ExitUsage {
+		t.Errorf("--bogus: exit %d", code)
 	}
 	if code := h.uninstall(); code != ExitUsage {
 		t.Errorf("piped stdin: exit %d", code)

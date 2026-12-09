@@ -76,6 +76,10 @@ var (
 	guidRe  = regexp.MustCompile(`^[0-9A-Za-z-]{1,64}$`)
 )
 
+// ValidOwner reports whether s is a user or organization name within the
+// owner rule ValidRepo applies.
+func ValidOwner(s string) bool { return ownerRe.MatchString(s) }
+
 // ValidRepo reports whether s is owner/name within GitHub's limits.
 func ValidRepo(s string) bool {
 	owner, name, ok := strings.Cut(s, "/")

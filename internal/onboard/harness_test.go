@@ -49,8 +49,8 @@ type call struct {
 
 func (c call) String() string { return filepath.Base(c.cmd.Path) + " " + strings.Join(c.cmd.Args, " ") }
 
-// fakeSys models security, launchctl and systemctl. Any other program
-// fails the test: no test may reach gh or tailscale.
+// fakeSys models security, launchctl, systemctl and gh (fakeGH). Any
+// other program fails the test: no test may reach GitHub or a tunnel.
 type fakeSys struct {
 	t   *testing.T
 	h   *harness
@@ -88,6 +88,8 @@ type fakeSys struct {
 	activeState, lastExit string
 	// onRun runs after each call, outside the lock.
 	onRun func(c sysexec.Cmd)
+
+	gh *fakeGH
 }
 
 func (f *fakeSys) Run(ctx context.Context, c sysexec.Cmd) (sysexec.Result, error) {
@@ -105,6 +107,8 @@ func (f *fakeSys) Run(ctx context.Context, c sysexec.Cmd) (sysexec.Result, error
 func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 	a := c.Args
 	switch c.Path {
+	case ghBin:
+		return f.gh.reply(c)
 	case secret.SecurityPath:
 		switch {
 		case len(a) > 0 && a[0] == "find-generic-password":
@@ -151,6 +155,7 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 				return sysexec.Result{ExitCode: 5, Stderr: []byte("Bootstrap failed: 5: Input/output error")}
 			}
 			f.loaded, f.startedAt = true, f.h.now
+			f.gh.restart()
 			return sysexec.Result{}
 		case len(a) == 2 && a[0] == "bootout" && a[1] == svc:
 			if !f.loaded {
@@ -183,6 +188,7 @@ func (f *fakeSys) reply(c sysexec.Cmd) sysexec.Result {
 				return sysexec.Result{ExitCode: 1, Stderr: []byte("Job failed")}
 			}
 			f.loaded, f.enabled, f.startedAt = true, true, f.h.now
+			f.gh.restart()
 			return sysexec.Result{}
 		case "--user disable --now " + UnitName:
 			if !f.loaded && !f.enabled {
@@ -234,17 +240,21 @@ func mutating(c sysexec.Cmd) bool {
 		return !(len(a) > 0 && a[0] == "find-generic-password")
 	case LaunchctlPath:
 		return !(len(a) > 0 && a[0] == "print")
+	case ghBin:
+		return len(a) > 4 && a[0] == "api" && a[4] != "GET"
 	}
 	s := strings.Join(a, " ")
 	return !(strings.HasPrefix(s, "--user is-active ") || strings.HasPrefix(s, "--user show "))
 }
 
 // readOnly reports whether c is on the dry-run probe list of section 4.1:
-// the Keychain existence query without -w, launchctl print and systemctl
-// --user is-active.
+// the Keychain existence query without -w, launchctl print, systemctl
+// --user is-active and the gh hook list GET.
 func readOnly(c sysexec.Cmd) bool {
 	a := c.Args
 	switch c.Path {
+	case ghBin:
+		return len(a) == 7 && a[0] == "api" && a[4] == "GET" && strings.HasSuffix(strings.SplitN(a[6], "?", 2)[0], "/hooks")
 	case secret.SecurityPath:
 		return len(a) == 5 && a[0] == "find-generic-password"
 	case LaunchctlPath:
@@ -263,6 +273,11 @@ type harness struct {
 	sys    *fakeSys
 	stdout *bytes.Buffer
 	stderr *bytes.Buffer
+	// noGH takes gh off the PATH.
+	noGH bool
+	// leakURL, when set, is a URL that may appear only in the state file
+	// and in gh input and output (a smee channel).
+	leakURL string
 }
 
 // newHarness builds an Env for goos with home under t.TempDir() and fakes
@@ -288,6 +303,7 @@ func newHarness(t *testing.T, goos string) *harness {
 		t.Fatal(err)
 	}
 	h.sys = &fakeSys{t: t, h: h}
+	h.sys.gh = newFakeGH(h.sys)
 	h.env = &Env{
 		Home:     h.home,
 		UID:      os.Getuid(),
@@ -307,6 +323,10 @@ func newHarness(t *testing.T, goos string) *harness {
 				return h.bin, nil
 			case "systemctl":
 				return "/usr/bin/systemctl", nil
+			case "gh":
+				if !h.noGH {
+					return ghBin, nil
+				}
 			}
 			return "", errors.New("not found")
 		},
@@ -328,7 +348,12 @@ func (h *harness) probe(ctx context.Context, sock string) (*hub.Status, error) {
 	if !h.sys.loaded || h.sys.broken {
 		return nil, errors.New("dial unix " + sock + ": connect: no such file or directory")
 	}
-	return &hub.Status{StartedAt: h.sys.startedAt, Rejections: map[string]uint64{}}, nil
+	if h.sys.gh.hub == nil {
+		return &hub.Status{StartedAt: h.sys.startedAt, Rejections: map[string]uint64{}}, nil
+	}
+	st := h.sys.gh.hub.Status()
+	st.StartedAt = h.sys.startedAt
+	return &st, nil
 }
 
 // interactive makes stdin a terminal that answers with lines.
@@ -404,10 +429,13 @@ func (h *harness) snapshot() map[string]string {
 	return out
 }
 
-// scanLeaks is B3: the secret appears only on the stdin of security -i
-// and the stdout of security find-generic-password -w. It is in no argv,
-// no environment, no other command input or output, nothing setup,
-// doctor or uninstall printed, and no file but the secret file.
+// scanLeaks is B3: the secret appears only on the stdin of security -i,
+// the stdout of security find-generic-password -w and the stdin of gh api
+// --method POST <target>/hooks --input -. It is in no argv, no
+// environment, no other command input or output, nothing setup, doctor
+// or uninstall printed, and no file but the secret file. A smee URL in
+// leakURL appears in no argv and nothing printed, and in no file but the
+// state file.
 func (h *harness) scanLeaks() {
 	t := h.t
 	for _, s := range []string{generated, testkit.Secret} {
@@ -427,7 +455,9 @@ func (h *harness) scanLeaks() {
 				}
 			}
 			keychainIn := c.cmd.Path == secret.SecurityPath && len(c.cmd.Args) == 1 && c.cmd.Args[0] == "-i"
-			if in(c.cmd.Stdin) && !keychainIn {
+			ghIn := c.cmd.Path == ghBin && len(c.cmd.Args) == 9 && c.cmd.Args[4] == "POST" &&
+				strings.HasSuffix(c.cmd.Args[6], "/hooks") && c.cmd.Args[7] == "--input" && c.cmd.Args[8] == "-"
+			if in(c.cmd.Stdin) && !keychainIn && !ghIn {
 				t.Errorf("B3: secret on the stdin of %s", c)
 			}
 			keychainOut := c.cmd.Path == secret.SecurityPath && len(c.cmd.Args) > 0 && c.cmd.Args[len(c.cmd.Args)-1] == "-w"
@@ -450,6 +480,26 @@ func (h *harness) scanLeaks() {
 			}
 			if b, err := os.ReadFile(p); err == nil && in(b) {
 				t.Errorf("B3: secret in %s", p)
+			}
+			return nil
+		})
+	}
+	if u := h.leakURL; u != "" {
+		in := func(b []byte) bool { return bytes.Contains(b, []byte(u)) }
+		for _, c := range h.sys.calls() {
+			if strings.Contains(strings.Join(c.cmd.Args, " "), u) {
+				t.Errorf("smee URL in the argv of %s", c)
+			}
+		}
+		if in(h.stdout.Bytes()) || in(h.stderr.Bytes()) {
+			t.Errorf("smee URL printed:\n%s\n%s", h.stdout, h.stderr)
+		}
+		filepath.WalkDir(h.home, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || p == filepath.Join(h.home, ".gh-run-tap", "setup.json") {
+				return nil
+			}
+			if b, err := os.ReadFile(p); err == nil && in(b) {
+				t.Errorf("smee URL in %s", p)
 			}
 			return nil
 		})

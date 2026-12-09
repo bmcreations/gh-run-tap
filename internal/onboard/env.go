@@ -250,6 +250,18 @@ func (p *prompter) ask(question string, def bool) bool {
 	return false
 }
 
+// line asks question and returns the trimmed answer. ok is false at end of
+// input and after a cancel; callers check ctx.Err() after it.
+func (p *prompter) line(question string) (answer string, ok bool) {
+	fmt.Fprintf(p.out, "%s ", question)
+	l, err := p.readLine()
+	if p.ctx.Err() != nil || (err != nil && l == "") {
+		fmt.Fprintln(p.out)
+		return "", false
+	}
+	return strings.TrimSpace(l), true
+}
+
 // interrupted returns the exit code for a cancelled ctx: the cause
 // carries the signal when the caller set one, else 130.
 func interrupted(ctx context.Context) int {

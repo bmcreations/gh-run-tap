@@ -33,6 +33,10 @@ type setupOpts struct {
 	secretStore                       string
 	port                              int
 	socket                            string
+	// publicURL is --public-url in canonical form.
+	publicURL  string
+	allowTrial bool
+	targets    []target
 }
 
 type multi []string
@@ -74,21 +78,49 @@ func parseSetup(e *Env, args []string) (setupOpts, int) {
 	fs.BoolVar(&o.noService, "no-service", false, "skip the background service")
 	fs.IntVar(&o.port, "port", DefaultPort, "loopback port the daemon listens on")
 	fs.StringVar(&o.socket, "socket", "", "daemon socket path (default ~/.gh-run-tap/tap.sock)")
-	// Steps S3 and S5 to S8 arrive in later builds.
+	var rawURL string
+	var repos, orgs multi
+	fs.StringVar(&rawURL, "public-url", "", "public webhook URL, https://<host>/webhook")
+	fs.BoolVar(&o.allowTrial, "allow-trial-url", false, "register a webhook against a trycloudflare.com or smee.io URL")
+	fs.Var(&repos, "repo", "create a webhook on owner/name (repeatable)")
+	fs.Var(&orgs, "org", "create a webhook on an organization")
+	// Steps S5 and S8 arrive in later builds.
 	var later multi
-	fs.String("public-url", "", "public webhook URL ("+notBuilt+")")
-	fs.Bool("allow-trial-url", false, "accept a trycloudflare.com or smee.io URL ("+notBuilt+")")
 	fs.String("start-tunnel", "", "start a tunnel: tailscale ("+notBuilt+")")
-	fs.Var(&later, "repo", "create a webhook on owner/name ("+notBuilt+")")
-	fs.String("org", "", "create a webhook on an organization ("+notBuilt+")")
 	fs.Bool("skill", false, "install the agent skill ("+notBuilt+")")
 	fs.Var(&later, "skill-dir", "install the agent skill into this directory ("+notBuilt+")")
 	code := parseFlags(fs, args, map[string]bool{
-		"public-url": true, "allow-trial-url": true, "start-tunnel": true,
-		"repo": true, "org": true, "skill": true, "skill-dir": true,
+		"start-tunnel": true, "skill": true, "skill-dir": true,
 	}, e.Stderr)
 	if code >= 0 {
 		return o, code
+	}
+	if rawURL != "" {
+		u, err := parsePublicURL(rawURL)
+		if err != nil {
+			return o, usageError(e.Stderr, "setup", "--public-url: %v", err)
+		}
+		o.publicURL = u
+	}
+	if len(orgs) > 1 {
+		return o, usageError(e.Stderr, "setup", "--org may be given once")
+	}
+	for _, r := range repos {
+		t := target{scope: scopeRepo, name: r}
+		if !validTarget(t) {
+			return o, usageError(e.Stderr, "setup", "--repo %q is not owner/name", r)
+		}
+		o.targets = append(o.targets, t)
+	}
+	for _, n := range orgs {
+		t := target{scope: scopeOrg, name: n}
+		if !validTarget(t) {
+			return o, usageError(e.Stderr, "setup", "--org %q is not an organization name", n)
+		}
+		o.targets = append(o.targets, t)
+	}
+	if len(o.targets) > MaxTargets {
+		return o, usageError(e.Stderr, "setup", "%d targets; --repo and --org take at most %d together", len(o.targets), MaxTargets)
 	}
 	switch o.secretStore {
 	case "":
@@ -124,6 +156,10 @@ type setupRun struct {
 	// restart makes S4 restart a unit that is otherwise in place, after S2
 	// moved the secret to the file.
 	restart bool
+	// urlChanged is set when S3 recorded a new public URL.
+	urlChanged bool
+	// hooksFailed is set when S6 or S7 failed for any target.
+	hooksFailed bool
 }
 
 // Setup runs gh-run-tap setup with args (slice 3 spec section 4). A
@@ -199,6 +235,9 @@ func (s *setupRun) run(ctx context.Context) int {
 		return s.fail("%v", err)
 	}
 	s.st = st
+	if code := s.checkTargets(); code >= 0 {
+		return code
+	}
 	if s.o.dryRun {
 		s.plan("dry run: nothing below has been done")
 	}
@@ -210,6 +249,11 @@ func (s *setupRun) run(ctx context.Context) int {
 	if ctx.Err() != nil {
 		s.printSummary()
 		return interrupted(ctx)
+	}
+
+	// S3: public URL.
+	if code := s.publicURLStep(ctx); code != ExitOK {
+		return code
 	}
 
 	// S4: service. --no-service is recorded, so doctor reports the
@@ -230,6 +274,16 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
+	// S6 and S7: webhooks, last, so a failed run never leaves GitHub
+	// posting to a receiver that is not there.
+	if code := s.hooksStep(ctx); code != ExitOK {
+		return code
+	}
+	if ctx.Err() != nil {
+		s.printSummary()
+		return interrupted(ctx)
+	}
+
 	// S9: doctor. A dry run stops at the plan: doctor reads the secret
 	// with security find-generic-password -w, which is not on the
 	// read-only probe list of section 4.1.
@@ -242,7 +296,7 @@ func (s *setupRun) run(ctx context.Context) int {
 	fmt.Fprintln(s.e.Stdout)
 	rep := runDoctor(ctx, s.e, doctorOpts{socket: s.o.socket})
 	rep.writeText(s.e.Stdout)
-	if !rep.OK {
+	if !rep.OK || s.hooksFailed {
 		return ExitFailed
 	}
 	return ExitOK
@@ -664,18 +718,21 @@ func (s *setupRun) serviceStep(ctx context.Context) int {
 	}
 	switch {
 	case replace:
-		q := fmt.Sprintf("%s differs from what setup renders. Replace it and restart the daemon?", m.path)
+		q := fmt.Sprintf("%s differs from what setup renders. Replace it and restart the daemon?%s", m.path, s.restartWarning())
 		if yes, code := confirm(q, false); code != ExitOK {
 			return code
 		} else if !yes {
 			s.note("service: left as is; doctor reports the drift")
 			return ExitOK
 		}
-		s.e.logf("replacing %s: it differs from the rendered unit", m.path)
+		s.e.logf("replacing %s: it differs from the rendered unit.%s", m.path, s.restartWarning())
 	case loaded && s.restart:
 		// S2 already asked to copy the secret and restart the daemon.
+		if w := s.restartWarning(); w != "" {
+			s.e.logf("restarting the daemon.%s", w)
+		}
 	case loaded:
-		if yes, code := confirm(fmt.Sprintf("Write %s and restart the running daemon?", m.path), false); code != ExitOK {
+		if yes, code := confirm(fmt.Sprintf("Write %s and restart the running daemon?%s", m.path, s.restartWarning()), false); code != ExitOK {
 			return code
 		} else if !yes {
 			s.note("service: not restarted")

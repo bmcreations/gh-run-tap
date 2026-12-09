@@ -204,7 +204,7 @@ Rules that hold across steps:
 | Tailscale Funnel | `tailscale funnel --bg 18470` | `https://<machine>.<tailnet>.ts.net/webhook` | Publishes the port to the internet. MagicDNS, HTTPS and node-attribute prerequisites are **Open** |
 | smee | `smee --url <channel> --target http://127.0.0.1:18470/webhook` | The channel URL | The URL is a credential (spec §7). The flags are **Open** |
 
-- **URL rules.** `https` only; at most 2,048 characters; no userinfo, query or fragment; a DNS name, not an IP literal or `localhost`; port absent or one of 443, 8443, 10000; path exactly `/webhook`, or one path segment on `smee.io`.
+- **URL rules.** `https` only; at most 2,048 characters; no userinfo, query or fragment; a DNS name, not an IP literal or `localhost`; port absent or one of 443, 8443, 10000, except that a `smee.io` URL may not name a port; path exactly `/webhook`, or one path segment on `smee.io`.
 - **Trial URLs.** A host under `trycloudflare.com` or equal to `smee.io` needs `--allow-trial-url`, or a second typed confirmation, before S6 registers a hook against it.
 - **Allow-host.** The URL's host goes into the unit as `--allow-host`, at most 4 hosts. What each tunnel sends as `Host` is still **Open** (spec §11, item 5). S7 reports a rise in the host-rejection counter and names this as the cause.
 - **Funnel's hostname.** With `--start-tunnel tailscale`, S3 still needs the `ts.net` name before S5 runs. It comes from `--public-url`; reading it from `tailscale status` instead is **Open** (M5) and belongs to PR 6.
@@ -218,11 +218,14 @@ Preconditions: a public URL, a daemon that answers, `gh` on `PATH`, and `gh auth
 Per target, `repos/<owner>/<name>` or `orgs/<org>`, each validated before it enters a path:
 
 1. **List.** `gh api --hostname github.com --method GET '<target>/hooks?per_page=100&page=N'`, reading pages until one holds fewer than 100 hooks, at most 3 pages. A full third page fails the target: with more than 300 hooks unread, `setup` cannot rule out a duplicate.
+
+   The list is then compared with the target's records in the state file. A record whose hook the list does not hold is dropped. A record of an adopted hook (`created: false`) whose hook is no longer adoptable, because it was deactivated, repointed to another URL, or no longer sends JSON or `workflow_run`, is dropped too, and the hook is left on GitHub since `setup` did not create it; the steps below then create or adopt a hook that matches. A created hook that posts to another URL is reported with its delete command and keeps its record. A dry run reports these drops and writes nothing. A re-run of `setup` therefore clears a stale adopted record without `uninstall`.
 2. **Classify** each hook by `config.url` and `events`:
 
    | Existing hook | Action |
    |---|---|
-   | Same URL, events include `workflow_run` or `*` | Adopt it: create nothing, verify it in S7. With several, take the lowest id and report the rest |
+   | Same URL, events include `workflow_run` or `*`, active, `content_type` `json` | Adopt it: create nothing, verify it in S7. With several, take the lowest id and report the rest |
+   | Same URL, events include `workflow_run` or `*`, inactive or not JSON | Report it and leave it; `setup` does not adopt it and goes on to create. For an inactive hook, expect GitHub to refuse that create with a 422 (below) |
    | Same URL, other events only | Leave it and create ours. GitHub's docs allow hooks that share a config when their events do not overlap |
    | No hook with this URL | Create |
 
@@ -241,6 +244,7 @@ Failure handling:
 
 - A 404 on the list means the repo is missing or the token lacks permission. `setup` prints what is needed and stops for that target: the fine-grained "Webhooks" repository permission (write), or classic `write:repo_hook` or `repo`; for an org, an owner with the "Webhooks" organization permission or classic `admin:org_hook`. It prints `gh auth refresh --hostname github.com --scopes write:repo_hook` and does not run it.
 - A 422 on create is reported with GitHub's `message`, sanitized and cut to 200 characters. GitHub does not document the 422 text for a duplicate, which is why step 1 exists.
+- When the list held a hook with this URL and `workflow_run` that is not adoptable, the 422 message also names that hook's id and why it was not adopted, with the commands to fix it: for a hook that is only inactive, `gh api --hostname github.com --method PATCH <target>/hooks/<id> -F active=true` to reactivate it, after which a re-run adopts it, or the `DELETE` command, after which a re-run creates one; otherwise only the `DELETE` command. `setup` runs neither, since it did not create the hook. The 422 for an inactive hook on the same URL is from review of PR #9; whether GitHub also refuses a hook next to a non-JSON one is **Open** (M4).
 - Each `gh` call is one attempt. Nothing retries: the docs describe 422 as "validation failed, or the endpoint has been spammed".
 - `gh` output is parsed in memory and never logged, since a hook list contains URLs that can be credentials.
 - The ping and delete paths (`POST …/hooks/<id>/pings`, `DELETE …/hooks/<id>`) are from memory, not a checked page: **Open** (M4).
@@ -268,7 +272,7 @@ Read-only. It prints one line per check with `ok`, `warn` or `fail` and a fix, a
 | D7 | Receiver: `started_at`, rejection counters, age of `last_ping_at` and `last_delivery_at` | Never. Warns when no ping has ever arrived |
 | D8 | Public URL: the saved host is among the unit's `--allow-host` values | A saved URL whose host is not allowed |
 | D9 | Skill: the plugin copy or an installed copy exists and matches the embedded file | Never. Warns when absent or edited |
-| D10 | Hooks, with `--remote` only: each recorded hook exists, is active, includes `workflow_run` and has the saved URL | A recorded hook is gone or changed |
+| D10 | Hooks, with `--remote` only: each recorded hook exists, is active, includes `workflow_run` and has the saved URL | A recorded hook is gone or changed. For a changed adopted hook the fix is a `setup` re-run, which drops its record (4.6, step 1); for an inactive one, reactivate or delete it first |
 
 After `setup --no-service` the state file records the skip, so D5 warns `skipped (--no-service)` instead of failing. D6 still fails while no daemon answers, and its fix says to start `gh-run-tap serve` yourself. `setup --no-service` therefore exits 1 until a daemon started by hand answers, then 0.
 
@@ -357,8 +361,8 @@ B7. `--non-interactive` with no flags runs S2 and S4 only. A piped stdin without
 B8. The rendered plist and unit contain no environment block, no `--allow-host` beyond the validated hosts, and neither the secret nor a smee URL. Golden files cover both, with zero and with two allow-hosts.
 B9. Service failure: when the socket never answers, the new unit is unloaded and the previous file's bytes are restored.
 B10. On the macOS runner, `plutil -lint` accepts the rendered plist. On the Ubuntu runner, `systemd-analyze verify` in user mode accepts the rendered unit when the tool is present; its exact flags are **Open**. Both are read-only.
-B11. Hook list: 0, 1 and 150 hooks (two pages); a full third page fails the target; each row of the classify table; two matching hooks adopt the lower id.
-B12. Create and verify: the body equals the JSON of 4.6; `--hostname github.com` is on every call and no `-f` or `-F` appears; a ping that never arrives deletes a created hook and leaves an adopted one; each of the three diagnoses is chosen from its counter change. A 404 and a 422 print their messages and trigger no second attempt.
+B11. Hook list: 0, 1 and 150 hooks (two pages); a full third page fails the target; each row of the classify table; two matching hooks adopt the lower id; an adopted hook later repointed or deactivated loses its record on the next run (a dry run only plans it), after which D10 passes.
+B12. Create and verify: the body equals the JSON of 4.6; `--hostname github.com` is on every call and no `-f` or `-F` appears; a ping that never arrives deletes a created hook and leaves an adopted one; each of the three diagnoses is chosen from its counter change. A 404 and a 422 print their messages and trigger no second attempt. A 422 with an inactive hook on the URL names that hook with its reactivate and delete commands.
 B13. `uninstall` deletes only `created: true` hooks, removes a skill only on a hash match, stops before the secret when a hook delete fails, and with `--dry-run` changes nothing.
 B14. The skill: `name` equals its directory, the description is at most 1024 characters, the body is at most 120 lines and 6 KiB, and every exit code it names equals the constant in the code. The embedded bytes equal the plugin file's.
 B15. Release: `goreleaser check` passes, and the snapshot build yields exactly 4 archives and one `checksums.txt` with 4 lines. `gh-run-tap version` prints the stamped value.

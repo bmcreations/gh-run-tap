@@ -73,8 +73,9 @@ func TestDoctorPass(t *testing.T) {
 			} else {
 				wantStatus(t, r, "D3", StatusOK, h.secretPath())
 			}
-			if len(r.Checks) != 7 {
-				t.Errorf("%d checks, want 7 (D8 to D10 are not in this build)", len(r.Checks))
+			wantStatus(t, r, "D8", StatusWarn, "no public URL")
+			if len(r.Checks) != 8 {
+				t.Errorf("%d checks, want 8 (D9 is not in this build, D10 needs --remote)", len(r.Checks))
 			}
 		})
 	}
@@ -249,7 +250,7 @@ func TestDoctorD6RealSocket(t *testing.T) {
 	}
 	go srv.Serve()
 	t.Cleanup(func() { srv.Close() })
-	hb.RecordPing()
+	hb.RecordPing(0)
 	h.env.Probe = DefaultProbe
 	r := runDoctor(context.Background(), h.env, doctorOpts{socket: sock})
 	wantStatus(t, r, "D6", StatusOK, sock)
@@ -275,7 +276,7 @@ func TestDoctorJSON(t *testing.T) {
 	}
 	var checks []map[string]any
 	json.Unmarshal(raw["checks"], &checks)
-	if len(checks) != 7 {
+	if len(checks) != 8 {
 		t.Fatalf("%d checks", len(checks))
 	}
 	for i, c := range checks {
@@ -305,12 +306,6 @@ func TestDoctorExitAndUsage(t *testing.T) {
 	h := newHarness(t, "linux")
 	if code := h.doctor(); code != ExitFailed {
 		t.Errorf("unconfigured: exit %d", code)
-	}
-	if code := h.doctor("--remote"); code != ExitUsage {
-		t.Errorf("--remote: exit %d", code)
-	}
-	if !strings.Contains(h.stderr.String(), "not available in this build") {
-		t.Errorf("stderr: %s", h.stderr)
 	}
 	if code := h.doctor("--socket", "rel"); code != ExitUsage {
 		t.Errorf("relative socket: exit %d", code)

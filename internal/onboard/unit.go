@@ -171,6 +171,16 @@ func systemdQuote(s string) string {
 // unitBinary returns the program a rendered unit runs: the first
 // ProgramArguments string of a plist, or the first ExecStart word.
 func unitBinary(kind string, b []byte) (string, error) {
+	args, err := unitArgs(kind, b)
+	if err != nil {
+		return "", err
+	}
+	return args[0], nil
+}
+
+// unitArgs returns a unit's argv: the ProgramArguments strings of a plist,
+// or the words of the ExecStart line.
+func unitArgs(kind string, b []byte) ([]string, error) {
 	if kind == kindLaunchd {
 		var p struct {
 			Dict struct {
@@ -178,14 +188,14 @@ func unitBinary(kind string, b []byte) (string, error) {
 			} `xml:"dict"`
 		}
 		if err := xml.Unmarshal(b, &p); err != nil {
-			return "", err
+			return nil, err
 		}
 		d := xml.NewDecoder(bytes.NewReader(p.Dict.Inner))
 		wantArray := false
 		for {
 			tok, err := d.Token()
 			if err != nil {
-				return "", errors.New("no ProgramArguments")
+				return nil, errors.New("no ProgramArguments")
 			}
 			se, ok := tok.(xml.StartElement)
 			if !ok {
@@ -201,9 +211,9 @@ func unitBinary(kind string, b []byte) (string, error) {
 					Strings []string `xml:"string"`
 				}
 				if err := d.DecodeElement(&arr, &se); err != nil || len(arr.Strings) == 0 {
-					return "", errors.New("ProgramArguments is empty")
+					return nil, errors.New("ProgramArguments is empty")
 				}
-				return arr.Strings[0], nil
+				return arr.Strings, nil
 			}
 		}
 	}
@@ -212,29 +222,45 @@ func unitBinary(kind string, b []byte) (string, error) {
 		if !ok {
 			continue
 		}
-		return firstSystemdWord(rest), nil
+		if words := systemdWords(rest); len(words) > 0 {
+			return words, nil
+		}
+		return nil, errors.New("ExecStart is empty")
 	}
-	return "", errors.New("no ExecStart line")
+	return nil, errors.New("no ExecStart line")
 }
 
-// firstSystemdWord undoes systemdQuote on the first word of an ExecStart.
-func firstSystemdWord(s string) string {
-	if !strings.HasPrefix(s, `"`) {
-		w, _, _ := strings.Cut(s, " ")
-		return strings.ReplaceAll(strings.ReplaceAll(w, "%%", "%"), "$$", "$")
-	}
-	var b strings.Builder
-	for i := 1; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '\\' && i+1 < len(s):
+// systemdWords undoes systemdQuote on each word of an ExecStart.
+func systemdWords(s string) []string {
+	unspec := strings.NewReplacer("%%", "%", "$$", "$")
+	var words []string
+	for i := 0; i < len(s); {
+		if s[i] == ' ' {
 			i++
-			b.WriteByte(s[i])
-		case c == '"':
-			return strings.ReplaceAll(strings.ReplaceAll(b.String(), "%%", "%"), "$$", "$")
-		default:
+			continue
+		}
+		var b strings.Builder
+		if s[i] != '"' {
+			for ; i < len(s) && s[i] != ' '; i++ {
+				b.WriteByte(s[i])
+			}
+			words = append(words, unspec.Replace(b.String()))
+			continue
+		}
+		for i++; i < len(s); i++ {
+			c := s[i]
+			if c == '\\' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if c == '"' {
+				i++
+				break
+			}
 			b.WriteByte(c)
 		}
+		words = append(words, unspec.Replace(b.String()))
 	}
-	return b.String()
+	return words
 }

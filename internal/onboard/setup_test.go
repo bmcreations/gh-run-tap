@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -307,26 +308,38 @@ func TestSetupUsage(t *testing.T) {
 	if code := h.setup(); code != ExitUsage {
 		t.Errorf("piped stdin: exit %d", code)
 	}
+	refused := map[string]bool{"--start-tunnel": true, "--skill": true, "--skill-dir": true}
+	many := []string{}
+	for i := 0; i < MaxTargets+1; i++ {
+		many = append(many, "--repo", fmt.Sprintf("o/r%d", i))
+	}
 	for _, args := range [][]string{
-		{"--public-url", "https://x.ts.net/webhook"},
-		{"--allow-trial-url"},
 		{"--start-tunnel", "tailscale"},
-		{"--repo", "a/b"},
-		{"--org", "a"},
 		{"--skill"},
 		{"--skill-dir", "/tmp/x"},
 		{"--secret-store", "vault"},
 		{"--port", "0"},
 		{"--socket", "rel/tap.sock"},
 		{"extra"},
+		{"--public-url", "http://x.ts.net/webhook"},
+		{"--public-url", "https://127.0.0.1/webhook"},
+		{"--repo", "nobody"},
+		{"--repo", "../x"},
+		{"--org", "a/b"},
+		{"--org", "a", "--org", "b"},
+		many,
+		// Targets without a URL, and a trial URL without
+		// --allow-trial-url, fail before any step under --non-interactive.
+		{"--repo", "a/b"},
+		{"--public-url", "https://smee.io/abc", "--repo", "a/b"},
+		{"--public-url", "https://x.trycloudflare.com/webhook", "--org", "a"},
 	} {
 		h.stderr.Reset()
 		code := h.setup(append([]string{"--non-interactive"}, args...)...)
 		if code != ExitUsage {
 			t.Errorf("%q: exit %d", args, code)
 		}
-		if strings.HasPrefix(args[0], "--") && args[0] != "--secret-store" && args[0] != "--port" && args[0] != "--socket" &&
-			!strings.Contains(h.stderr.String(), "not available in this build") {
+		if got := strings.Contains(h.stderr.String(), "not available in this build"); got != refused[args[0]] {
 			t.Errorf("%q: stderr %q", args, h.stderr)
 		}
 	}
@@ -808,7 +821,7 @@ func TestSetupMoveSecretKeepsForeignItem(t *testing.T) {
 func TestSetupInteractive(t *testing.T) {
 	t.Run("yes", func(t *testing.T) {
 		h := newHarness(t, "linux")
-		h.interactive("y", "y")
+		h.interactive("y", "", "y")
 		if code := h.setup(); code != ExitOK {
 			t.Fatalf("exit %d\n%s", code, h.stderr)
 		}
@@ -820,14 +833,14 @@ func TestSetupInteractive(t *testing.T) {
 		// Empty answers take the defaults: Yes for the secret and a new
 		// service.
 		h := newHarness(t, "linux")
-		h.interactive("", "")
+		h.interactive("", "", "")
 		if code := h.setup(); code != ExitOK {
 			t.Fatalf("exit %d\n%s", code, h.stderr)
 		}
 	})
 	t.Run("decline service", func(t *testing.T) {
 		h := newHarness(t, "linux")
-		h.interactive("y", "n")
+		h.interactive("y", "", "n")
 		h.setup()
 		if _, err := os.Stat(h.unitPath()); err == nil {
 			t.Error("unit written after No")

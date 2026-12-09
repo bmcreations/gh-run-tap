@@ -122,6 +122,9 @@ type Hub struct {
 	started  time.Time
 	lastDel  time.Time
 	lastPing time.Time
+	// pingHook is the hook_id of the last verified ping, 0 when it had
+	// none.
+	pingHook int64
 	counters map[string]uint64
 
 	dedupe    map[string]time.Time
@@ -163,10 +166,14 @@ func (h *Hub) RecordDelivery() {
 	h.mu.Unlock()
 }
 
-// RecordPing stamps last_ping_at.
-func (h *Hub) RecordPing() {
+// RecordPing stamps last_ping_at and records hookID, the hook_id from the
+// verified ping body, as last_ping_hook_id. Both change together, so a
+// status never pairs a new time with an old id. A hookID of 0 or less
+// means the body had none and clears the id.
+func (h *Hub) RecordPing(hookID int64) {
 	h.mu.Lock()
 	h.lastPing = h.now().UTC()
+	h.pingHook = max(hookID, 0)
 	h.mu.Unlock()
 }
 
@@ -479,9 +486,13 @@ func (h *Hub) List(sink Sink) []SubInfo {
 
 // Status is the receiver status that list and status report.
 type Status struct {
-	StartedAt      time.Time         `json:"started_at"`
-	LastDeliveryAt *time.Time        `json:"last_delivery_at"`
-	LastPingAt     *time.Time        `json:"last_ping_at"`
+	StartedAt      time.Time  `json:"started_at"`
+	LastDeliveryAt *time.Time `json:"last_delivery_at"`
+	LastPingAt     *time.Time `json:"last_ping_at"`
+	// LastPingHookID is the hook_id in the body of the last ping whose
+	// signature verified (slice 3 spec section 4.6). setup's verify step
+	// matches it against the hook it pinged.
+	LastPingHookID *int64            `json:"last_ping_hook_id"`
 	Rejections     map[string]uint64 `json:"rejections"`
 	Connections    int               `json:"connections"`
 	Subscriptions  int               `json:"subscriptions"`
@@ -500,6 +511,10 @@ func (h *Hub) Status() Status {
 	if !h.lastPing.IsZero() {
 		t := h.lastPing
 		st.LastPingAt = &t
+		if h.pingHook > 0 {
+			id := h.pingHook
+			st.LastPingHookID = &id
+		}
 	}
 	for _, n := range counterNames {
 		st.Rejections[n] = h.counters[n]

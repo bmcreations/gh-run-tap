@@ -15,7 +15,7 @@ import (
 )
 
 type uninstallOpts struct {
-	dryRun, nonInteractive, secret, skill bool
+	dryRun, nonInteractive, secret, skill, hooks bool
 }
 
 type uninstallRun struct {
@@ -26,12 +26,13 @@ type uninstallRun struct {
 	ask     *prompter
 	summary []string
 	failed  bool
+	// halted ends a dry run early, where the real run would fail.
+	halted bool
 }
 
 // Uninstall runs gh-run-tap uninstall with args (slice 3 spec section
-// 5.2). It reverses setup from the state file in the order service, skill,
-// secret, state file. Hook deletion arrives with the webhook step, so
-// --hooks is refused in this build.
+// 5.2). It reverses setup from the state file in the order hooks, service,
+// skill, secret, state file.
 func Uninstall(ctx context.Context, e *Env, args []string) int {
 	var o uninstallOpts
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
@@ -40,8 +41,8 @@ func Uninstall(ctx context.Context, e *Env, args []string) int {
 	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "ask nothing; remove the service and what a flag names")
 	fs.BoolVar(&o.secret, "secret", false, "remove the webhook secret")
 	fs.BoolVar(&o.skill, "skill", false, "remove the installed agent skill files")
-	fs.Bool("hooks", false, "delete the webhooks setup created ("+notBuilt+")")
-	if code := parseFlags(fs, args, map[string]bool{"hooks": true}, e.Stderr); code >= 0 {
+	fs.BoolVar(&o.hooks, "hooks", false, "delete the webhooks setup created; adopted ones are left")
+	if code := parseFlags(fs, args, nil, e.Stderr); code >= 0 {
 		return code
 	}
 	if !o.nonInteractive && !o.dryRun && !e.StdinTTY {
@@ -99,9 +100,9 @@ func (u *uninstallRun) run(ctx context.Context) int {
 	}
 	u.st = st
 
-	for _, step := range []func(context.Context){u.service, u.skills, u.secretStep} {
+	for _, step := range []func(context.Context){u.hooks, u.service, u.skills, u.secretStep} {
 		step(ctx)
-		if ctx.Err() != nil || u.failed {
+		if ctx.Err() != nil || u.failed || u.halted {
 			// Anything not yet reversed stays recorded.
 			if exists && !u.o.dryRun {
 				if err := writeState(u.e.statePath(), u.st); err != nil {
@@ -116,6 +117,96 @@ func (u *uninstallRun) run(ctx context.Context) int {
 	}
 	u.stateFile(exists)
 	return u.finish(ctx)
+}
+
+// hooks deletes the hooks setup created and lists the adopted ones, which
+// it leaves on GitHub; stateFile drops their records once the run is done.
+// A failed delete sets failed, which stops the run before the secret, so
+// the hook still verifies and a later uninstall --hooks can retry it.
+func (u *uninstallRun) hooks(ctx context.Context) {
+	var created []int // indexes into u.st.Hooks
+	for i, h := range u.st.Hooks {
+		if h.Created {
+			created = append(created, i)
+			continue
+		}
+		u.note("hooks: left %s hook %d: setup adopted it and did not create it", target{scope: h.Scope, name: h.Target}, h.ID)
+	}
+	if len(created) == 0 {
+		return
+	}
+	want := u.o.hooks
+	if !want && u.interactive() {
+		want = u.ask.ask(fmt.Sprintf("Delete the %d webhook(s) setup created?", len(created)), false)
+		if ctx.Err() != nil {
+			// The state file stays as it was.
+			return
+		}
+	}
+	if !want {
+		for _, i := range created {
+			h := u.st.Hooks[i]
+			u.note("hooks: left %s hook %d (pass --hooks to delete it)", target{scope: h.Scope, name: h.Target}, h.ID)
+		}
+		return
+	}
+	path, err := ghPath(u.e)
+	if err != nil {
+		if u.o.dryRun {
+			// The plan still prints; it says where the real run would stop.
+			u.note("hooks: cannot delete the %d hook(s) setup created: %v. The real run would stop here, before the service and the secret", len(created), err)
+			u.halted = true
+			return
+		}
+		u.note("hooks: cannot delete the %d hook(s) setup created: %v", len(created), err)
+		u.failed = true
+		return
+	}
+	g := gh{e: u.e, path: path}
+	// A dry run updates u.st as the real run would, without writing it, so
+	// its state-file line matches what the real run does.
+	gone := map[int]bool{}
+	defer func() {
+		kept := u.st.Hooks[:0:0]
+		for i, h := range u.st.Hooks {
+			if !gone[i] {
+				kept = append(kept, h)
+			}
+		}
+		u.st.Hooks = kept
+	}()
+	for _, i := range created {
+		h := u.st.Hooks[i]
+		t := target{scope: h.Scope, name: h.Target}
+		switch {
+		case ctx.Err() != nil:
+			return
+		case (h.Scope != scopeRepo && h.Scope != scopeOrg) || !validTarget(t) || h.ID <= 0:
+			u.note("hooks: record %q/%d in %s is not a valid hook; fix or remove it by hand", h.Target, h.ID, u.e.statePath())
+			u.failed = true
+		case u.o.dryRun:
+			u.note("hooks: run %s", describe(g.cmd("DELETE", hookPath(t, h.ID), nil)))
+			gone[i] = true
+		default:
+			err := g.deleteHook(ctx, t, h.ID, u.st.PublicURL)
+			if errors.Is(err, errHookNotFound) {
+				// GitHub also sends 404 to a token that cannot manage the
+				// hook, so only a hook list without it proves it gone.
+				if err = g.hookGone(ctx, t, h.ID, u.st.PublicURL); err == nil {
+					u.note("hooks: %s hook %d is already gone", t, h.ID)
+					gone[i] = true
+					continue
+				}
+			}
+			if err != nil {
+				u.note("hooks: deleting %s hook %d failed: %s; it stays recorded", t, h.ID, redactURL(err.Error(), u.st.PublicURL))
+				u.failed = true
+				continue
+			}
+			u.note("hooks: deleted %s hook %d", t, h.ID)
+			gone[i] = true
+		}
+	}
 }
 
 // service unloads the unit and removes the unit file. On systemd a
@@ -210,7 +301,6 @@ func (u *uninstallRun) skills(ctx context.Context) {
 			kept = append(kept, s)
 		case u.o.dryRun:
 			u.note("skill: remove %s", s.Path)
-			kept = append(kept, s)
 		default:
 			if err := os.Remove(s.Path); err != nil {
 				u.note("skill: removing %s failed: %v", s.Path, err)
@@ -289,10 +379,9 @@ func (u *uninstallRun) secretStep(ctx context.Context) {
 	if !u.removeStores(own) {
 		return
 	}
-	if !u.o.dryRun {
-		// What setup created is gone, or was gone already.
-		u.st.SecretStore, u.st.SecretCreated = "", false
-	}
+	// What setup created is gone, or was gone already (or would be, in a
+	// dry run).
+	u.st.SecretStore, u.st.SecretCreated = "", false
 	if len(foreign) == 0 {
 		return
 	}
@@ -385,6 +474,15 @@ func (u *uninstallRun) stateFile(exists bool) {
 	if !exists {
 		return
 	}
+	// Adopted hooks were never setup's to remove: their records go now that
+	// the run is done.
+	var hooks []HookState
+	for _, h := range u.st.Hooks {
+		if h.Created {
+			hooks = append(hooks, h)
+		}
+	}
+	u.st.Hooks = hooks
 	keep := u.st.SecretCreated || len(u.st.Skills) > 0 || len(u.st.Hooks) > 0
 	switch {
 	case u.o.dryRun && keep:
