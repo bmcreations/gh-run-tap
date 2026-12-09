@@ -2,6 +2,7 @@ package mcpchannel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -66,6 +67,38 @@ type ListSub struct {
 	Runs      []RunState `json:"runs"`
 }
 
+// WaitArgs are the wait tool's arguments.
+type WaitArgs struct {
+	Repo           string `json:"repo"`
+	SHA            string `json:"sha,omitempty"`
+	PR             int64  `json:"pr,omitempty"`
+	Workflow       string `json:"workflow,omitempty"`
+	Until          string `json:"until,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	After          string `json:"after,omitempty"`
+}
+
+// WaitResult is the wait tool's result.
+type WaitResult = tapclient.WaitResult
+
+// waitInputSchema is the Slice 2 spec section 5.2 schema, verbatim plus
+// descriptions.
+var waitInputSchema = json.RawMessage(`{
+  "type": "object",
+  "required": ["repo"],
+  "additionalProperties": false,
+  "properties": {
+    "repo": {"type": "string", "description": "owner/name of the GitHub repository"},
+    "sha": {"type": "string", "description": "commit SHA or prefix, 7 to 64 hex characters"},
+    "pr": {"type": "integer", "minimum": 1, "description": "pull request number"},
+    "workflow": {"type": "string", "description": "workflow name, exact and case-sensitive"},
+    "until": {"enum": ["settled", "completed", "change"], "default": "settled",
+      "description": "settled: every known run completed and 10 s of quiet, or at once on a failed run; completed: any run completes; change: any new state"},
+    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 55},
+    "after": {"type": "string", "maxLength": 2048, "description": "the cursor of an earlier wait result"}
+  }
+}`)
+
 func (a *Adapter) addTools() {
 	mcp.AddTool(a.server, &mcp.Tool{
 		Name: "subscribe",
@@ -82,6 +115,13 @@ func (a *Adapter) addTools() {
 		Description: "Receiver status (start time, last delivery, last ping, rejection counters), when the canary was sent, " +
 			"and each subscription of this session with its expiry and last known run states. Answers from the daemon's cache; no GitHub call.",
 	}, a.list)
+	mcp.AddTool(a.server, &mcp.Tool{
+		Name: "wait",
+		Description: "Block until GitHub Actions runs for a repo and one of sha, pr, workflow reach a condition, or until timeout_seconds. " +
+			"Needs no subscribe and sends no channel message. Pass the result's cursor back as after on the next call. " +
+			"outcome timeout means not yet, not failure.",
+		InputSchema: waitInputSchema,
+	}, a.wait)
 }
 
 func (a *Adapter) daemon(ctx context.Context) error {
@@ -179,4 +219,38 @@ func (a *Adapter) list(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) 
 		})
 	}
 	return nil, out, nil
+}
+
+func (a *Adapter) wait(ctx context.Context, _ *mcp.CallToolRequest, in WaitArgs) (*mcp.CallToolResult, WaitResult, error) {
+	select {
+	case a.waits <- struct{}{}:
+		defer func() { <-a.waits }()
+	default:
+		return nil, WaitResult{}, fmt.Errorf("at most %d wait calls run at once in this session; let one return first", maxWaits)
+	}
+	if err := a.daemon(ctx); err != nil {
+		return nil, WaitResult{}, err
+	}
+	res, err := tapclient.Wait(ctx, a.sess, tapclient.WaitRequest{
+		Key:     tapclient.Key{Repo: in.Repo, SHA: in.SHA, PR: in.PR, Workflow: in.Workflow},
+		Until:   in.Until,
+		Timeout: time.Duration(in.TimeoutSeconds) * time.Second,
+		After:   in.After,
+		Settle:  a.opts.Settle,
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, tapclient.ErrBadKey), errors.Is(err, tapclient.ErrBadWait), errors.Is(err, tapclient.ErrBadCursor):
+		// These texts are fixed in tapclient; nothing caller-written is
+		// echoed.
+		return nil, WaitResult{}, err
+	case unreachable(err):
+		return nil, WaitResult{}, errNoDaemon
+	case errors.Is(err, tapclient.ErrUnexpectedReply):
+		return nil, WaitResult{}, errors.New("wait failed: gh-run-tap serve sent an unexpected reply")
+	default:
+		return nil, WaitResult{}, fmt.Errorf("wait refused: %s", errText(err))
+	}
+	a.log.Info("wait returned", "outcome", res.Outcome, "reason", res.Reason, "runs", len(res.Runs), "waited_seconds", res.WaitedSeconds)
+	return nil, res, nil
 }
