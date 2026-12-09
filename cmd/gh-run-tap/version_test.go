@@ -29,19 +29,19 @@ func TestResolveBuild(t *testing.T) {
 		want                  string
 	}{
 		{
-			name: "stamped by goreleaser", version: "0.1.0", commit: rev, date: "2026-12-09T12:00:00Z",
+			name: "stamped by goreleaser", version: "0.1.0", commit: "5f7ea47", date: "2026-12-09T12:00:00Z",
 			read: func() (*debug.BuildInfo, bool) { t.Error("build info read for a stamped build"); return nil, false },
-			want: "gh-run-tap 0.1.0 (commit " + rev + ", built 2026-12-09T12:00:00Z)",
+			want: "gh-run-tap 0.1.0 (commit 5f7ea47, built 2026-12-09T12:00:00Z)",
 		},
 		{
 			name: "go build in a clean checkout", version: "dev",
 			read: vcsInfo(rev, "2026-12-08T10:00:00Z", "false"),
-			want: "gh-run-tap dev (commit 5f7ea47c0ffe, built 2026-12-08T10:00:00Z)",
+			want: "gh-run-tap dev (commit 5f7ea47, built 2026-12-08T10:00:00Z)",
 		},
 		{
 			name: "go build with local edits", version: "dev",
 			read: vcsInfo(rev, "2026-12-08T10:00:00Z", "true"),
-			want: "gh-run-tap dev (commit 5f7ea47c0ffe-dirty, built 2026-12-08T10:00:00Z)",
+			want: "gh-run-tap dev (commit 5f7ea47-dirty, built 2026-12-08T10:00:00Z)",
 		},
 		{
 			// go install ...@latest records a module version but no VCS

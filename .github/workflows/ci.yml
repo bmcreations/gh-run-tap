@@ -87,7 +87,7 @@ jobs:
             exit 1
           fi
           for a in dist/*.tar.gz; do
-            files=$(tar tzf "$a" | sort | tr '\n' ' ')
+            files=$(tar tzf "$a" | LC_ALL=C sort | tr '\n' ' ')
             [ "$files" = "LICENSE README.md gh-run-tap " ] || { echo "$a holds: $files"; exit 1; }
           done
           if grep -nE '^[[:space:]]*service do' dist/homebrew/gh-run-tap.rb; then

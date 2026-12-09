@@ -30,6 +30,8 @@ HOMEBREW_TAP_TOKEN=dummy goreleaser release --snapshot --clean --skip=publish
 
 ## Cutting a release
 
+Do not push a tag until PR 3 of the slice 3 spec has merged. The formula's caveat tells people to run `gh-run-tap setup`, and that command arrives in PR 3.
+
 From an up-to-date `main` whose CI passed:
 
 ```sh
@@ -38,6 +40,16 @@ git push origin v0.1.0
 ```
 
 The workflow listens for tags matching `v[0-9]+.[0-9]+.[0-9]+*` and stops after 15 minutes. GoReleaser strips the `v`, so the archives and `gh-run-tap version` report `0.1.0`.
+
+A pre-release tag such as `v0.2.0-rc.1` also matches. It gets a GitHub release with archives, but the formula is not updated (`skip_upload: auto`), so `brew install` stays on the last full release.
+
+## A failed formula push
+
+GoReleaser creates the GitHub release before it pushes the formula. With a missing or expired `HOMEBREW_TAP_TOKEN`, the job fails after the release exists, and the tap still points at the previous version. To recover, replace the secret, delete the release but keep the tag, then re-run the failed job from the Actions tab:
+
+```sh
+gh release delete v0.1.0 --yes
+```
 
 ## After the release
 

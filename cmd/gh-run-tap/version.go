@@ -9,7 +9,7 @@ import (
 
 // Set at build time by GoReleaser:
 //
-//	-X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+//	-X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
 //
 // A build without them (go build, go install) reports version "dev" and
 // takes the commit and date from the Go toolchain's VCS stamp when it has one.
@@ -52,8 +52,8 @@ func resolveBuild(version, commit, date string, read func() (*debug.BuildInfo, b
 		}
 	}
 	if b.commit == "" && rev != "" {
-		if len(rev) > 12 {
-			rev = rev[:12]
+		if len(rev) > 7 {
+			rev = rev[:7]
 		}
 		if dirty {
 			rev += "-dirty"

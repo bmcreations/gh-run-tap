@@ -17,7 +17,7 @@ builds:
     goos: [darwin, linux]
     goarch: [arm64, amd64]
     ldflags:
-      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
 
 archives:
   - formats: [tar.gz]
@@ -47,6 +47,9 @@ brews:
       owner: bmcreations
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    # A pre-release tag such as v0.2.0-rc.1 still builds a GitHub release,
+    # but leaves the formula alone.
+    skip_upload: auto
     commit_msg_template: "Brew formula update for gh-run-tap version {{ .Tag }}"
     homepage: https://github.com/bmcreations/gh-run-tap
     description: Push GitHub Actions workflow_run events to agent sessions without polling
