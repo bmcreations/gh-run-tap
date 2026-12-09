@@ -72,6 +72,11 @@ func (t tailscale) enableCmd(target string) sysexec.Cmd {
 	return t.cmd("funnel", "--bg", "--yes", "--https="+strconv.Itoa(FunnelHTTPSPort), "--set-path="+WebhookPath, target)
 }
 
+// enableCommand is enableCmd as a user types it.
+func enableCommand(target string) string {
+	return fmt.Sprintf("tailscale funnel --bg --https=%d --set-path=%s %s", FunnelHTTPSPort, WebhookPath, target)
+}
+
 // offCmd removes the /webhook handler on port 443 and nothing else.
 // tailscale drops the port's TCP and AllowFunnel entries only when no
 // handler is left on it.
@@ -231,25 +236,37 @@ func (c serveConfig) funnelOn(host string) bool {
 	return false
 }
 
+// serves reports whether /webhook on host:443 proxies to target with
+// Funnel on.
+func (c serveConfig) serves(host, target string) bool {
+	return c.proxy(host) == target && c.funnelOn(host)
+}
+
 // funnelUse is what port 443 holds.
 type funnelUse int
 
 const (
 	// funnelFree: nothing serves on port 443.
 	funnelFree funnelUse = iota
-	// funnelOurs: /webhook proxies to the daemon with Funnel on.
+	// funnelOurs: /webhook proxies to the daemon with Funnel on. Other
+	// handlers on 443 do not matter: Funnel already publishes the port,
+	// so adopting the handler publishes nothing new.
 	funnelOurs
 	// funnelTaken: anything else. Setup changes nothing: Funnel is turned
 	// on per host and port, so adding a handler beside another would
 	// publish both.
 	funnelTaken
+	// funnelMoved: the Funnel setup started proxies to the target it
+	// recorded, and --port has changed the daemon's. S5 points the same
+	// /webhook handler at the new target after S4.
+	funnelMoved
 )
 
 func (c serveConfig) use(host, target string) (funnelUse, string) {
 	if len(c.Foreground) > 0 {
 		return funnelTaken, "a foreground tailscale serve or funnel session is running"
 	}
-	if c.proxy(host) == target && c.funnelOn(host) {
+	if c.serves(host, target) {
 		return funnelOurs, ""
 	}
 	p := ":" + strconv.Itoa(FunnelHTTPSPort)
@@ -277,6 +294,8 @@ type tunnelProbe struct {
 	host   string
 	target string
 	use    funnelUse
+	// from is the target a funnelMoved handler proxies to now.
+	from string
 }
 
 // probeTunnel runs tailscale status --json and serve status --json.
@@ -293,6 +312,15 @@ func (s *setupRun) probeTunnel(ctx context.Context) (*tunnelProbe, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The Funnel recorded still proxies to the old port.
+	rec := s.st.Tunnel
+	if rec.Kind == TunnelTailscale && rec.Host == p.host && rec.Target != p.target && len(cfg.Foreground) == 0 && cfg.serves(p.host, rec.Target) {
+		if !rec.StartedBySetup {
+			return nil, fmt.Errorf("the Funnel setup adopted proxies to %s, not %s, and setup changes no Funnel it did not start. To move it, run: %s", rec.Target, p.target, enableCommand(p.target))
+		}
+		p.use, p.from = funnelMoved, rec.Target
+		return p, nil
+	}
 	var why string
 	if p.use, why = cfg.use(p.host, p.target); p.use == funnelTaken {
 		return nil, fmt.Errorf("%s; setup changes no serve config it did not make. Free port %d or pass --public-url with your own tunnel", why, FunnelHTTPSPort)
@@ -307,7 +335,22 @@ func funnelURL(host string) string { return "https://" + host + WebhookPath }
 // public URL S3 records. It returns ExitUsage when --public-url names
 // another URL. A failed probe fails S5, which skips S6.
 func (s *setupRun) tunnelPreflight(ctx context.Context) int {
-	if s.o.startTunnel == "" && s.interactive() && s.o.publicURL == "" && s.st.PublicURL == "" && s.st.Tunnel.Kind == "" {
+	rec := s.st.Tunnel
+	if s.o.startTunnel == "" && rec.Kind == TunnelTailscale && rec.Target != "" && rec.Target != funnelTarget(s.o.port) {
+		if rec.StartedBySetup && s.interactive() {
+			yes := s.ask.ask(fmt.Sprintf("The Funnel setup started proxies to %s. Point it at %s?", rec.Target, funnelTarget(s.o.port)), false)
+			if ctx.Err() != nil {
+				return s.stopped(ctx)
+			}
+			if yes {
+				s.o.startTunnel = TunnelTailscale
+			}
+		}
+		if s.o.startTunnel == "" {
+			s.note("tunnel: %s", s.staleFunnel(rec))
+		}
+	}
+	if s.o.startTunnel == "" && s.interactive() && s.o.publicURL == "" && s.st.PublicURL == "" && rec.Kind == "" {
 		if _, err := tailscalePath(s.e); err == nil {
 			yes := s.ask.ask(fmt.Sprintf("Publish %s on this machine's tailnet name with Tailscale Funnel? Anyone on the internet can then reach that path.", WebhookPath), false)
 			if ctx.Err() != nil {
@@ -339,16 +382,38 @@ func (s *setupRun) tunnelPreflight(ctx context.Context) int {
 	return -1
 }
 
+// moveCommand is the setup command that points the Funnel setup started
+// at the daemon on port.
+func moveCommand(port int) string {
+	c := "gh-run-tap setup --start-tunnel tailscale"
+	if port != DefaultPort {
+		c += " --port " + strconv.Itoa(port)
+	}
+	return c
+}
+
+// staleFunnel says that rec, a Funnel left on its old target, no longer
+// matches the daemon on --port, and how to fix it.
+func (s *setupRun) staleFunnel(rec TunnelState) string {
+	want := funnelTarget(s.o.port)
+	if !rec.StartedBySetup {
+		return fmt.Sprintf("the Funnel setup adopted proxies to %s, not %s; setup changes no Funnel it did not start. To move it, run: %s", rec.Target, want, enableCommand(want))
+	}
+	return fmt.Sprintf("the Funnel setup started proxies to %s, not %s; left it. To move it, run: %s. To remove it: gh-run-tap uninstall --tunnel", rec.Target, want, moveCommand(s.o.port))
+}
+
 func (s *setupRun) tunnelFail(format string, a ...any) {
 	s.tunnelFailed = true
 	s.note(format, a...)
 }
 
-// tunnelStep is S5. It adopts a Funnel that already serves /webhook, or
-// starts one on a free port 443 and checks it took.
+// tunnelStep is S5, which runs before S3 so a Funnel that does not start
+// never has its URL recorded. It adopts a Funnel that already serves
+// /webhook, or starts one on a free port 443 and checks it took. Moving a
+// Funnel to a new port waits for tunnelMoveStep, after S4.
 func (s *setupRun) tunnelStep(ctx context.Context) int {
 	p := s.tunnel
-	if p == nil {
+	if p == nil || p.use == funnelMoved {
 		return ExitOK
 	}
 	rec := TunnelState{Kind: TunnelTailscale, HTTPSPort: FunnelHTTPSPort, Path: WebhookPath, Host: p.host, Target: p.target}
@@ -405,6 +470,63 @@ func (s *setupRun) tunnelStep(ctx context.Context) int {
 	}
 	s.rollbackTunnel(ctx, p)
 	s.tunnelFail("tunnel: Funnel not started: %v", why)
+	return ExitOK
+}
+
+// tunnelMoveStep is S5 for a Funnel setup started whose target --port
+// changed. It runs after S4, so the handler moves only once the daemon
+// listens on the new port. The enable replaces the /webhook handler in
+// place; Funnel is already on for host:443, so nothing new is published.
+// The record keeps the old target until the read-back shows the new one.
+func (s *setupRun) tunnelMoveStep(ctx context.Context) int {
+	p := s.tunnel
+	if p == nil || p.use != funnelMoved {
+		return ExitOK
+	}
+	enable := p.ts.enableCmd(p.target)
+	if s.o.dryRun {
+		s.plan("tunnel: would run %s, moving the Funnel from %s", describe(enable), p.from)
+		return ExitOK
+	}
+	if !s.o.noService && (s.st.Service == nil || s.st.Service.Port != s.o.port) {
+		s.note("tunnel: left the Funnel proxying to %s: the service is not on port %d", p.from, s.o.port)
+		return ExitOK
+	}
+	cfg, err := p.ts.serveStatus(ctx)
+	if err != nil {
+		s.tunnelFail("tunnel: Funnel not moved: %v", err)
+		return ExitOK
+	}
+	if len(cfg.Foreground) > 0 || !cfg.serves(p.host, p.from) {
+		s.tunnelFail("tunnel: Funnel not moved: %s%s no longer proxies to %s with Funnel on", hostPort(p.host), WebhookPath, p.from)
+		return ExitOK
+	}
+	res, err := s.e.run(ctx, enable)
+	var why error
+	if err != nil || res.ExitCode != 0 {
+		why = toolError(enable, res, err)
+	} else if cfg, err := p.ts.serveStatus(ctx); err != nil {
+		why = fmt.Errorf("checking the Funnel: %v", err)
+	} else if !cfg.serves(p.host, p.target) {
+		why = fmt.Errorf("%s exited 0, but serve status shows no Funnel on %s%s to %s", filepath.Base(enable.Path), hostPort(p.host), WebhookPath, p.target)
+	}
+	if why == nil {
+		s.st.Tunnel.Target = p.target
+		if err := s.saveState(); err != nil {
+			return s.fail("%v", err)
+		}
+		s.note("tunnel: Funnel moved; %s proxies to %s, not %s", displayURL(funnelURL(p.host)), p.target, p.from)
+		return ExitOK
+	}
+	// The handler stays setup's: record the target it proxies to now, so
+	// uninstall --tunnel can still remove it.
+	if cfg, err := p.ts.serveStatus(ctx); err == nil && cfg.proxy(p.host) == p.target {
+		s.st.Tunnel.Target = p.target
+		if err := s.saveState(); err != nil {
+			s.e.logf("gh-run-tap setup: %v", err)
+		}
+	}
+	s.tunnelFail("tunnel: Funnel not moved: %v", why)
 	return ExitOK
 }
 
@@ -491,7 +613,10 @@ func (u *uninstallRun) tunnel(ctx context.Context) {
 	got := cfg.proxy(t.Host)
 	switch {
 	case st.dnsName() != t.Host:
-		u.note("tunnel: this node is now %s, not %s; left its serve config. If the Funnel is still there, remove it with: %s", st.dnsName(), t.Host, offCommand())
+		// The Funnel may still be up under the old name, so the record
+		// stays for a later uninstall --tunnel.
+		u.note("tunnel: this node is now %s, not %s; left its serve config and kept the record. If the Funnel is still there, remove it with: %s", st.dnsName(), t.Host, offCommand())
+		return
 	case got == "":
 		u.note("tunnel: the Funnel on %s is already gone", displayURL(funnelURL(t.Host)))
 	case got != t.Target:
@@ -503,6 +628,18 @@ func (u *uninstallRun) tunnel(ctx context.Context) {
 			u.failed = true
 			return
 		}
+		// off can exit 0 and leave the handler, so read it back.
+		cfg, err := ts.serveStatus(ctx)
+		if err != nil {
+			u.note("tunnel: cannot check the Funnel was removed: %v", err)
+			u.failed = true
+			return
+		}
+		if cfg.proxy(t.Host) != "" {
+			u.note("tunnel: %s exited 0, but %s%s still has a handler; the record stays", filepath.Base(off.Path), hostPort(t.Host), WebhookPath)
+			u.failed = true
+			return
+		}
 		u.note("tunnel: removed the Funnel on %s; other serve handlers were left", displayURL(funnelURL(t.Host)))
 	}
 	u.st.Tunnel = TunnelState{}
@@ -510,24 +647,38 @@ func (u *uninstallRun) tunnel(ctx context.Context) {
 
 // ---- doctor -----------------------------------------------------------
 
-// funnelMissing is D8's warning for a recorded Funnel whose /webhook
-// handler is gone or no longer public, or "". It reads tailscale serve
-// status --json only.
-func (d *doctor) funnelMissing(ctx context.Context) string {
+// funnelMissing is D8's warning and fix for a recorded Funnel whose
+// /webhook handler is gone, no longer public, or proxies to another port
+// than the service's, or "". It reads tailscale serve status --json only.
+func (d *doctor) funnelMissing(ctx context.Context) (why, fix string) {
 	t := d.st.Tunnel
 	if t.Kind != TunnelTailscale {
-		return ""
+		return "", ""
 	}
+	fix = "run gh-run-tap setup --start-tunnel tailscale"
 	path, err := tailscalePath(d.e)
 	if err != nil {
-		return "the Funnel recorded cannot be checked: " + err.Error()
+		return "the Funnel recorded cannot be checked: " + err.Error(), fix
 	}
 	cfg, err := tailscale{e: d.e, path: path}.serveStatus(ctx)
 	if err != nil {
-		return "the Funnel recorded cannot be checked: " + err.Error()
+		return "the Funnel recorded cannot be checked: " + err.Error(), fix
 	}
-	if cfg.proxy(t.Host) != t.Target || !cfg.funnelOn(t.Host) {
-		return fmt.Sprintf("the Funnel recorded no longer serves %s%s to %s, so GitHub cannot reach the daemon", hostPort(t.Host), WebhookPath, t.Target)
+	// Without a service record the port is unknown; the recorded target
+	// stands in for it.
+	want := t.Target
+	if sv := d.st.Service; sv != nil && sv.Port != 0 {
+		want = funnelTarget(sv.Port)
+		if want != t.Target && cfg.serves(t.Host, t.Target) {
+			why = fmt.Sprintf("the Funnel on %s%s proxies to %s, but the daemon listens on port %d", hostPort(t.Host), WebhookPath, t.Target, sv.Port)
+			if !t.StartedBySetup {
+				return why, "run " + enableCommand(want)
+			}
+			return why, "run " + moveCommand(sv.Port) + ", or gh-run-tap uninstall --tunnel to remove it"
+		}
 	}
-	return ""
+	if !cfg.serves(t.Host, want) {
+		return fmt.Sprintf("the Funnel recorded no longer serves %s%s to %s, so GitHub cannot reach the daemon", hostPort(t.Host), WebhookPath, want), fix
+	}
+	return "", ""
 }

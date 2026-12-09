@@ -35,9 +35,13 @@ type fakeTS struct {
 	emptyServe string
 	// enableNoop makes funnel exit 0 and change nothing, as it can after
 	// printing a consent URL. enableNoFunnel adds the handler with Funnel
-	// off. enableExit fails it with that code.
-	enableNoop, enableNoFunnel bool
-	enableExit                 int
+	// off. enableExit fails it with that code; enableDenied fails it as
+	// tailscaled does for a user without operator rights, after the reads
+	// succeeded.
+	enableNoop, enableNoFunnel, enableDenied bool
+	enableExit                               int
+	// offNoop makes off exit 0 and leave the handler.
+	offNoop bool
 	// hang names calls that time out: "status", "serve status", "funnel"
 	// or "off".
 	hang map[string]bool
@@ -141,6 +145,9 @@ func (f *fakeTS) reply(c sysexec.Cmd) (sysexec.Result, bool) {
 		if len(a) != 6 || strings.Join(a[:5], " ") != "funnel --bg --yes --https=443 --set-path=/webhook" {
 			return sysexec.Result{}, false
 		}
+		if f.enableDenied {
+			return sysexec.Result{ExitCode: 1, Stderr: []byte("sending serve config: Access denied: serve config denied")}, true
+		}
 		if f.enableExit != 0 {
 			return sysexec.Result{ExitCode: f.enableExit, Stderr: []byte("Funnel is not enabled on your tailnet.")}, true
 		}
@@ -162,6 +169,9 @@ func (f *fakeTS) reply(c sysexec.Cmd) (sysexec.Result, bool) {
 		}
 		if _, ok := f.web[hp]["/webhook"]; !ok {
 			return sysexec.Result{ExitCode: 1, Stderr: []byte("error: failed to remove web serve: handler does not exist")}, true
+		}
+		if f.offNoop {
+			return sysexec.Result{}, true
 		}
 		delete(f.web[hp], "/webhook")
 		if len(f.web[hp]) == 0 {

@@ -16,9 +16,8 @@ func (d *doctor) publicURL(ctx context.Context) Check {
 	if c.Status != StatusOK {
 		return c
 	}
-	if why := d.funnelMissing(ctx); why != "" {
-		c.Status, c.Detail = StatusWarn, c.Detail+"; "+why
-		c.Fix = "run gh-run-tap setup --start-tunnel tailscale"
+	if why, fix := d.funnelMissing(ctx); why != "" {
+		c.Status, c.Detail, c.Fix = StatusWarn, c.Detail+"; "+why, fix
 	}
 	return c
 }

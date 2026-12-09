@@ -248,6 +248,7 @@ func TestFunnelPostCheck(t *testing.T) {
 		if !strings.Contains(h.stdout.String(), "exited 0, but serve status shows no Funnel") {
 			t.Errorf("stdout:\n%s", h.stdout)
 		}
+		noURLRecorded(t, h)
 		if h.state().Tunnel != (TunnelState{}) {
 			t.Errorf("tunnel = %+v", h.state().Tunnel)
 		}
@@ -266,6 +267,7 @@ func TestFunnelPostCheck(t *testing.T) {
 		if len(ts.web) != 0 || len(ts.tcp) != 0 {
 			t.Errorf("config left: %s", ts.serveJSON())
 		}
+		noURLRecorded(t, h)
 		if h.state().Tunnel != (TunnelState{}) {
 			t.Errorf("tunnel = %+v", h.state().Tunnel)
 		}
@@ -280,6 +282,7 @@ func TestFunnelPostCheck(t *testing.T) {
 		if !strings.Contains(h.stdout.String(), "exited with status 1: Funnel is not enabled") {
 			t.Errorf("stdout:\n%s", h.stdout)
 		}
+		noURLRecorded(t, h)
 		if got := h.tsMutating(); !reflect.DeepEqual(got, []string{tsEnable}) {
 			t.Errorf("mutating = %q", got)
 		}
@@ -302,6 +305,7 @@ func TestFunnelTimeouts(t *testing.T) {
 			if !strings.Contains(h.stdout.String(), "tailscale did not finish within 10s") {
 				t.Errorf("stdout:\n%s", h.stdout)
 			}
+			noURLRecorded(t, h)
 			if kind != "funnel" {
 				if got := h.tsMutating(); len(got) != 0 {
 					t.Errorf("mutating = %q", got)
@@ -547,7 +551,7 @@ func TestUninstallTunnel(t *testing.T) {
 	if code := h.uninstall("--non-interactive", "--tunnel", "--secret"); code != ExitOK {
 		t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
 	}
-	if got := h.tsCalls(); !reflect.DeepEqual(got, []string{"status --json", "serve status --json", tsOff}) {
+	if got := h.tsCalls(); !reflect.DeepEqual(got, []string{"status --json", "serve status --json", tsOff, "serve status --json"}) {
 		t.Errorf("tailscale calls = %q", got)
 	}
 	if got := ts.web[tsHost+":443"]; !reflect.DeepEqual(got, map[string]string{"/other": "http://127.0.0.1:3000"}) {
@@ -628,6 +632,10 @@ func TestUninstallTunnelGoneOrChanged(t *testing.T) {
 		}
 		if !strings.Contains(h.stdout.String(), "remove it with: tailscale "+tsOff) {
 			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		// The Funnel may still be up under the old name.
+		if tun := h.state().Tunnel; !tun.StartedBySetup || tun.Host != tsHost {
+			t.Errorf("record dropped: %+v", tun)
 		}
 	})
 }
@@ -720,5 +728,327 @@ func TestTunnelStateOmitsEmpty(t *testing.T) {
     "started_by_setup": false
   }`) {
 		t.Errorf("state:\n%s", b)
+	}
+}
+
+// noURLRecorded checks a failed S5 left no public URL and no ts.net
+// allow-host.
+func noURLRecorded(t *testing.T, h *harness) {
+	t.Helper()
+	st := h.state()
+	if st.PublicURL != "" {
+		t.Errorf("public URL = %q", st.PublicURL)
+	}
+	if slices.Contains(st.AllowHosts, tsHost) {
+		t.Errorf("allow hosts = %q", st.AllowHosts)
+	}
+}
+
+// noReset checks no tailscale call ran reset.
+func noReset(t *testing.T, h *harness) {
+	t.Helper()
+	for _, c := range h.tsCalls() {
+		if slices.Contains(strings.Fields(c), "reset") {
+			t.Errorf("ran tailscale %s", c)
+		}
+	}
+}
+
+// Every way S5 can fail, including a write denied after the reads passed.
+var funnelFailures = []struct {
+	name string
+	set  func(*fakeTS)
+}{
+	{"no handler", func(f *fakeTS) { f.enableNoop = true }},
+	{"funnel off", func(f *fakeTS) { f.enableNoFunnel = true }},
+	{"enable fails", func(f *fakeTS) { f.enableExit = 1 }},
+	{"denied", func(f *fakeTS) { f.enableDenied = true }},
+	{"funnel times out", func(f *fakeTS) { f.hang["funnel"] = true }},
+	{"serve status times out", func(f *fakeTS) { f.hang["serve status"] = true }},
+	{"status times out", func(f *fakeTS) { f.hang["status"] = true }},
+}
+
+// A failed S5 runs before S3, so the Funnel's URL is never recorded: a
+// fresh install saves no URL, and a saved URL, its allow-hosts and the
+// unit stay as they were, with no restart.
+func TestFunnelFailureKeepsURL(t *testing.T) {
+	for _, tc := range funnelFailures {
+		t.Run(tc.name+"/fresh", func(t *testing.T) {
+			h := newHarness(t, "linux")
+			tc.set(h.withTailscale())
+			if code := funnelSetup(h); code != ExitFailed {
+				t.Errorf("exit %d", code)
+			}
+			noURLRecorded(t, h)
+			if !strings.Contains(h.stdout.String(), "public URL: unchanged; the Funnel did not start") {
+				t.Errorf("stdout:\n%s", h.stdout)
+			}
+		})
+		t.Run(tc.name+"/saved", func(t *testing.T) {
+			h := newHarness(t, "linux")
+			const saved = "https://hooks.example.com/webhook"
+			if code := h.setup("--non-interactive", "--public-url", saved); code != ExitOK {
+				t.Fatalf("first run: exit %d", code)
+			}
+			before := h.state()
+			unit, err := os.ReadFile(h.unitPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.set(h.withTailscale())
+			h.sys.reset()
+			h.stdout.Reset()
+			if code := funnelSetup(h); code != ExitFailed {
+				t.Errorf("exit %d", code)
+			}
+			st := h.state()
+			if st.PublicURL != saved || !reflect.DeepEqual(st.AllowHosts, before.AllowHosts) {
+				t.Errorf("public URL = %q, allow hosts = %q; want %q, %q", st.PublicURL, st.AllowHosts, saved, before.AllowHosts)
+			}
+			if after, _ := os.ReadFile(h.unitPath()); string(after) != string(unit) {
+				t.Errorf("unit changed:\n%s", after)
+			}
+			for _, c := range h.sys.calls() {
+				if c.cmd.Path != tsBin && mutating(c.cmd) {
+					t.Errorf("mutating call %s", c)
+				}
+			}
+		})
+	}
+}
+
+// Our handler with Funnel on is adopted even beside another path on 443:
+// Funnel already publishes the port, so setup publishes nothing new and
+// makes no mutating call.
+func TestFunnelAdoptedBesideOtherPath(t *testing.T) {
+	h := newHarness(t, "linux")
+	ts := h.withTailscale()
+	ts.serveOurs(DefaultPort, true)
+	ts.web[tsHost+":443"]["/app"] = "http://127.0.0.1:3000"
+	if code := funnelSetup(h); code != ExitOK {
+		t.Fatalf("exit %d\n%s", code, h.stdout)
+	}
+	if got := h.tsMutating(); len(got) != 0 {
+		t.Errorf("mutating = %q", got)
+	}
+	if tun := h.state().Tunnel; tun.Kind != "tailscale" || tun.StartedBySetup {
+		t.Errorf("tunnel = %+v", tun)
+	}
+	if !strings.Contains(h.stdout.String(), "adopted, so uninstall leaves it") {
+		t.Errorf("stdout:\n%s", h.stdout)
+	}
+}
+
+const (
+	movedTarget = "http://127.0.0.1:19000/webhook"
+	tsMove      = "funnel --bg --yes --https=443 --set-path=/webhook " + movedTarget
+)
+
+// A changed --port moves a Funnel setup started, only with consent, and
+// only after S4 has the daemon on the new port.
+func TestFunnelMove(t *testing.T) {
+	t.Run("start-tunnel", func(t *testing.T) {
+		h, ts := funneled(t)
+		ts.web[tsHost+":443"]["/app"] = "http://127.0.0.1:3000"
+		if code := funnelSetup(h, "--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		noReset(t, h)
+		if got := h.tsMutating(); !reflect.DeepEqual(got, []string{tsMove}) {
+			t.Errorf("mutating = %q", got)
+		}
+		// The move comes after the service restart.
+		calls := h.sys.calls()
+		last, move := -1, -1
+		for i, c := range calls {
+			switch {
+			case c.cmd.Path == tsBin && mutating(c.cmd):
+				move = i
+			case mutating(c.cmd):
+				last = i
+			}
+		}
+		if last < 0 || move < last {
+			t.Errorf("move at %d, last service call at %d", move, last)
+		}
+		if got := ts.web[tsHost+":443"]; got["/webhook"] != movedTarget || got["/app"] != "http://127.0.0.1:3000" {
+			t.Errorf("handlers = %v", got)
+		}
+		if tun := h.state().Tunnel; tun.Target != movedTarget || !tun.StartedBySetup {
+			t.Errorf("tunnel = %+v", tun)
+		}
+		if !strings.Contains(h.stdout.String(), "tunnel: Funnel moved") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		if c := check(t, h.report(), "D8"); c.Status != StatusOK {
+			t.Errorf("D8 = %+v", c)
+		}
+		// A rerun on the new port changes nothing.
+		h.sys.reset()
+		if code := funnelSetup(h, "--port", "19000"); code != ExitOK {
+			t.Fatalf("rerun: exit %d\n%s", code, h.stdout)
+		}
+		if got := h.mutatingCalls(); len(got) != 0 {
+			t.Errorf("rerun made mutating calls: %v", got)
+		}
+	})
+	t.Run("typed y", func(t *testing.T) {
+		h, _ := funneled(t)
+		// Move the Funnel, replace the unit, no webhook, no skill.
+		h.interactive("y", "y", "", "n")
+		if code := h.setup("--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		noReset(t, h)
+		if !strings.Contains(h.stderr.String(), "The Funnel setup started proxies to http://127.0.0.1:18470/webhook. Point it at "+movedTarget+"?") {
+			t.Errorf("stderr:\n%s", h.stderr)
+		}
+		if got := h.tsMutating(); !reflect.DeepEqual(got, []string{tsMove}) {
+			t.Errorf("mutating = %q\n%s\n%s", got, h.stdout, h.stderr)
+		}
+	})
+	t.Run("service declined", func(t *testing.T) {
+		// The daemon stays on the old port, so the Funnel stays with it.
+		h, ts := funneled(t)
+		h.interactive("y", "n", "", "n")
+		if code := h.setup("--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		if got := h.tsMutating(); len(got) != 0 {
+			t.Errorf("mutating = %q", got)
+		}
+		if !strings.Contains(h.stdout.String(), "tunnel: left the Funnel proxying to http://127.0.0.1:18470/webhook: the service is not on port 19000") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		if ts.web[tsHost+":443"]["/webhook"] != funnelTarget(DefaultPort) {
+			t.Errorf("handlers = %v", ts.web)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		run  func(h *harness) int
+	}{
+		{"non-interactive", func(h *harness) int { return h.setup("--non-interactive", "--port", "19000") }},
+		// Decline the move, keep the URL, replace the unit, no webhook, no skill.
+		{"typed n", func(h *harness) int { h.interactive("n", "", "y", "", "n"); return h.setup("--port", "19000") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ts := funneled(t)
+			if code := tc.run(h); code != ExitOK {
+				t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+			}
+			// No probe; the one read is doctor's D8 at the end of setup.
+			if got := h.tsCalls(); !reflect.DeepEqual(got, []string{"serve status --json"}) {
+				t.Errorf("tailscale calls = %q", got)
+			}
+			want := "left it. To move it, run: gh-run-tap setup --start-tunnel tailscale --port 19000. To remove it: gh-run-tap uninstall --tunnel"
+			if !strings.Contains(h.stdout.String(), want) {
+				t.Errorf("stdout:\n%s", h.stdout)
+			}
+			if ts.web[tsHost+":443"]["/webhook"] != funnelTarget(DefaultPort) {
+				t.Errorf("handler moved: %v", ts.web)
+			}
+			c := check(t, h.report(), "D8")
+			if c.Status != StatusWarn || !strings.Contains(c.Detail, "but the daemon listens on port 19000") || !strings.Contains(c.Fix, "gh-run-tap setup --start-tunnel tailscale --port 19000") {
+				t.Errorf("D8 = %+v", c)
+			}
+			noReset(t, h)
+		})
+	}
+	t.Run("adopted", func(t *testing.T) {
+		h := newHarness(t, "linux")
+		ts := h.withTailscale()
+		ts.serveOurs(DefaultPort, true)
+		if code := funnelSetup(h); code != ExitOK {
+			t.Fatalf("first run: exit %d", code)
+		}
+		h.sys.reset()
+		h.stdout.Reset()
+		if code := funnelSetup(h, "--port", "19000"); code != ExitFailed {
+			t.Errorf("exit %d", code)
+		}
+		if got := h.tsMutating(); len(got) != 0 {
+			t.Errorf("mutating = %q", got)
+		}
+		want := "setup changes no Funnel it did not start. To move it, run: tailscale funnel --bg --https=443 --set-path=/webhook " + movedTarget
+		if !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		if tun := h.state().Tunnel; tun.Target != funnelTarget(DefaultPort) || tun.StartedBySetup {
+			t.Errorf("tunnel = %+v", tun)
+		}
+		// Without --start-tunnel the run goes on and prints the same command.
+		h.sys.reset()
+		h.stdout.Reset()
+		if code := h.setup("--non-interactive", "--port", "19000"); code != ExitOK {
+			t.Errorf("exit %d", code)
+		}
+		if !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		if c := check(t, h.report(), "D8"); c.Status != StatusWarn || c.Fix != "run tailscale funnel --bg --https=443 --set-path=/webhook "+movedTarget {
+			t.Errorf("D8 = %+v", c)
+		}
+		noReset(t, h)
+	})
+	t.Run("enable fails", func(t *testing.T) {
+		h, ts := funneled(t)
+		ts.enableDenied = true
+		if code := funnelSetup(h, "--port", "19000"); code != ExitFailed {
+			t.Errorf("exit %d", code)
+		}
+		if got := h.tsMutating(); !reflect.DeepEqual(got, []string{tsMove}) {
+			t.Errorf("mutating = %q", got)
+		}
+		if ts.web[tsHost+":443"]["/webhook"] != funnelTarget(DefaultPort) {
+			t.Errorf("handlers = %v", ts.web)
+		}
+		if tun := h.state().Tunnel; tun.Target != funnelTarget(DefaultPort) || !tun.StartedBySetup {
+			t.Errorf("tunnel = %+v", tun)
+		}
+		if h.state().PublicURL != tsURL {
+			t.Errorf("public URL = %q", h.state().PublicURL)
+		}
+		if !strings.Contains(h.stdout.String(), "tunnel: Funnel not moved") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		noReset(t, h)
+	})
+	t.Run("dry run", func(t *testing.T) {
+		h, _ := funneled(t)
+		before := h.snapshot()
+		if code := h.setup("--dry-run", "--start-tunnel", "tailscale", "--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stderr)
+		}
+		for _, c := range h.sys.calls() {
+			if !readOnly(c.cmd) {
+				t.Errorf("dry run called %s", c)
+			}
+		}
+		if !strings.Contains(h.stdout.String(), "moving the Funnel from http://127.0.0.1:18470/webhook") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+		if !reflect.DeepEqual(before, h.snapshot()) {
+			t.Error("dry run changed files")
+		}
+	})
+}
+
+// off can exit 0 and leave the handler; uninstall reads it back, fails
+// and keeps the record.
+func TestUninstallTunnelOffNoop(t *testing.T) {
+	h, ts := funneled(t)
+	ts.offNoop = true
+	if code := h.uninstall("--non-interactive", "--tunnel"); code != ExitFailed {
+		t.Errorf("exit %d", code)
+	}
+	if !strings.Contains(h.stdout.String(), "still has a handler; the record stays") {
+		t.Errorf("stdout:\n%s", h.stdout)
+	}
+	if !h.state().Tunnel.StartedBySetup {
+		t.Error("record dropped")
+	}
+	if !h.sys.loaded {
+		t.Error("service removed after the tunnel failed")
 	}
 }

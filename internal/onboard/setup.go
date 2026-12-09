@@ -262,8 +262,22 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
-	// S3: public URL.
-	if code := s.publicURLStep(ctx); code != ExitOK {
+	// S5: Tailscale Funnel, only with --start-tunnel tailscale or a typed
+	// y. It runs before S3, so S3 records the Funnel's URL only once the
+	// Funnel serves it.
+	if code := s.tunnelStep(ctx); code != ExitOK {
+		return code
+	}
+	if ctx.Err() != nil {
+		s.printSummary()
+		return interrupted(ctx)
+	}
+
+	// S3: public URL. A failed S5 leaves the saved URL and allow-hosts as
+	// they were.
+	if s.tunnelFailed {
+		s.note("public URL: unchanged; the Funnel did not start")
+	} else if code := s.publicURLStep(ctx); code != ExitOK {
 		return code
 	}
 
@@ -285,9 +299,9 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
-	// S5: Tailscale Funnel, only with --start-tunnel tailscale or a typed
-	// y.
-	if code := s.tunnelStep(ctx); code != ExitOK {
+	// S5, second half: point a Funnel setup started at a new --port, now
+	// that the daemon listens there.
+	if code := s.tunnelMoveStep(ctx); code != ExitOK {
 		return code
 	}
 	if ctx.Err() != nil {

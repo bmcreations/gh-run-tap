@@ -81,7 +81,7 @@ gh-run-tap setup --public-url https://<random>.trycloudflare.com/webhook --allow
 
 Funnel publishes a path on your node's `ts.net` name to the whole internet, not only the tailnet. Tailscale's [Funnel docs](https://tailscale.com/kb/1223/funnel) list what the node needs:
 
-- Tailscale v1.38.3 or later
+- Tailscale v1.52.0 or later for the `tailscale funnel --bg --set-path` syntax setup uses (Funnel itself needs v1.38.3)
 - MagicDNS on, and HTTPS certificates enabled for the tailnet
 - the `funnel` node attribute for this node in the tailnet policy file
 - a public port of 443, 8443 or 10000
@@ -92,7 +92,7 @@ Funnel publishes a path on your node's `ts.net` name to the whole internet, not 
 gh-run-tap setup --start-tunnel tailscale --repo owner/name
 ```
 
-`setup` reads `tailscale status --json` and checks that the node is running and has a MagicDNS name, HTTPS certificates, the `funnel` attribute and Funnel allowed on port 443. It does not check the version. It then reads `tailscale serve status --json` and stops if anything other than its own handler is on port 443. A handler from an earlier run is kept as it is. Otherwise it runs:
+`setup` reads `tailscale status --json` and checks that the node is running and has a MagicDNS name, HTTPS certificates, the `funnel` attribute and Funnel allowed on port 443. It does not check the version. It then reads `tailscale serve status --json`. If its own `/webhook` handler is already on port 443 with Funnel on, it keeps it as it is, whatever else 443 serves, since Funnel already publishes that port. Otherwise it stops if anything is on port 443. Then it runs:
 
 ```sh
 tailscale funnel --bg --yes --https=443 --set-path=/webhook http://127.0.0.1:18470/webhook
@@ -104,9 +104,21 @@ Only `/webhook` is published. Funnel strips the `/webhook` prefix before proxyin
 
 `--dry-run` makes only the two read-only `tailscale` calls and prints the `funnel` command it would run.
 
+If the Funnel doesn't start, `setup` keeps the public URL it had saved and skips the webhooks.
+
+### Changing the port
+
+A Funnel `setup` started proxies to the port it ran with. After `setup --port 19000`, the Funnel still points at the old port, and `setup` says so. To move it, pass `--start-tunnel tailscale` with the new port; once the daemon listens there, `setup` points the same `/webhook` handler at it:
+
+```sh
+gh-run-tap setup --start-tunnel tailscale --port 19000
+```
+
+A Funnel `setup` adopted is never moved; `setup` prints the `tailscale funnel` command that would move it.
+
 ### Why setup needs port 443 to itself
 
-Funnel is switched on for a host and port, not for a path. If another handler already serves `/` or `/app` on 443, turning Funnel on for `/webhook` publishes that handler too. `setup` refuses rather than publish something it did not set up.
+Funnel is switched on for a host and port, not for a path. If another handler already serves `/` or `/app` on 443, turning Funnel on for `/webhook` publishes that handler too. `setup` refuses rather than publish something it did not set up. The one exception is its own handler with Funnel already on: the port is public already, so keeping the handler publishes nothing new.
 
 If 443 is in use, you can run the Funnel on 8443 yourself, provided nothing else is on 8443:
 
