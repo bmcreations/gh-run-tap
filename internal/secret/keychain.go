@@ -135,3 +135,23 @@ func (k Keychain) Write(value string) error {
 	}
 	return nil
 }
+
+// Delete removes the item. It reports ErrNotFound when there is none.
+// Callers delete only an item that setup created, or one the person
+// confirmed (slice 3 spec sections 4.3 and 5.2).
+func (k Keychain) Delete() error {
+	if k.GOOS != "darwin" {
+		return ErrNotFound
+	}
+	res, err := k.run([]string{"delete-generic-password",
+		"-s", KeychainService, "-a", KeychainAccount}, nil)
+	switch {
+	case err != nil:
+		return fmt.Errorf("deleting the Keychain item failed: %v", err)
+	case res.ExitCode == exitNotFound:
+		return ErrNotFound
+	case res.ExitCode != 0:
+		return fmt.Errorf("deleting the Keychain item failed: security exited with status %d", res.ExitCode)
+	}
+	return nil
+}

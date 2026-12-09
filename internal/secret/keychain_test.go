@@ -47,6 +47,8 @@ func (f *fakeSecurity) Run(ctx context.Context, c sysexec.Cmd) (sysexec.Result, 
 		kind = "read"
 	case len(c.Args) > 0 && c.Args[0] == "find-generic-password":
 		kind = "exists"
+	case len(c.Args) > 0 && c.Args[0] == "delete-generic-password":
+		kind = "delete"
 	}
 	if code, ok := f.exit[kind]; ok {
 		return sysexec.Result{ExitCode: code}, nil
@@ -59,6 +61,12 @@ func (f *fakeSecurity) Run(ctx context.Context, c sysexec.Cmd) (sysexec.Result, 
 		if kind == "read" {
 			return sysexec.Result{Stdout: []byte(*f.item + "\n")}, nil
 		}
+		return sysexec.Result{}, nil
+	case "delete":
+		if f.item == nil {
+			return sysexec.Result{ExitCode: 44}, nil
+		}
+		f.item = nil
 		return sysexec.Result{}, nil
 	case "write":
 		const prefix = "add-generic-password -s gh-run-tap -a webhook-secret -w "
@@ -302,5 +310,33 @@ func TestKeychainExists(t *testing.T) {
 				t.Errorf("%s: existence query passed -w", c.name)
 			}
 		}
+	}
+}
+
+func TestKeychainDelete(t *testing.T) {
+	v := strings.Repeat("v", 40)
+	f := &fakeSecurity{item: &v}
+	if err := darwin(f).Delete(); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if f.item != nil {
+		t.Fatal("the item is still there")
+	}
+	if err := darwin(f).Delete(); !errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("second Delete = %v, want ErrNotFound", err)
+	}
+	want := []string{"delete-generic-password", "-s", "gh-run-tap", "-a", "webhook-secret"}
+	for _, call := range f.recorded() {
+		if call.Path != "/usr/bin/security" || !slices.Equal(call.Args, want) || call.Stdin != nil {
+			t.Errorf("call %s %q stdin %q", call.Path, call.Args, call.Stdin)
+		}
+	}
+	failing := &fakeSecurity{item: &v, exit: map[string]int{"delete": 51}}
+	if err := darwin(failing).Delete(); err == nil || errors.Is(err, secret.ErrNotFound) {
+		t.Fatalf("Delete with exit 51 = %v", err)
+	}
+	linux := &fakeSecurity{item: &v}
+	if err := (secret.Keychain{Runner: linux, GOOS: "linux"}).Delete(); !errors.Is(err, secret.ErrNotFound) || len(linux.recorded()) != 0 {
+		t.Fatalf("linux Delete = %v with %d calls", err, len(linux.recorded()))
 	}
 }
