@@ -1,0 +1,13 @@
+#!/bin/sh
+# Starts `gh-run-tap mcp` for Claude Code. The daemon (`gh-run-tap serve`)
+# must already be running; this script only finds the program.
+# Set GH_RUN_TAP_BIN to use a specific build.
+for bin in "$GH_RUN_TAP_BIN" "$(command -v gh-run-tap 2>/dev/null)" \
+	"$HOME/.local/bin/gh-run-tap" "$HOME/go/bin/gh-run-tap" \
+	/opt/homebrew/bin/gh-run-tap /usr/local/bin/gh-run-tap; do
+	if [ -n "$bin" ] && [ -x "$bin" ]; then
+		exec "$bin" mcp "$@"
+	fi
+done
+echo "gh-run-tap-mcp: gh-run-tap not found. Install it with 'go install github.com/bmcreations/gh-run-tap/cmd/gh-run-tap@latest' or set GH_RUN_TAP_BIN." >&2
+exit 127

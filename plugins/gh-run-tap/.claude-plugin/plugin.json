@@ -1,0 +1,10 @@
+{
+  "name": "gh-run-tap",
+  "description": "MCP channel server that relays workflow_run events from a local gh-run-tap daemon.",
+  "author": {
+    "name": "Brandon McAnsh"
+  },
+  "homepage": "https://github.com/bmcreations/gh-run-tap",
+  "repository": "https://github.com/bmcreations/gh-run-tap",
+  "license": "MIT"
+}

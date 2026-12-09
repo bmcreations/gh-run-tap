@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "gh-run-tap": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/gh-run-tap-mcp"
+    }
+  }
+}

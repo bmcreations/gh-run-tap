@@ -1,0 +1,15 @@
+{
+  "name": "gh-run-tap",
+  "owner": {
+    "name": "Brandon McAnsh",
+    "url": "https://github.com/bmcreations"
+  },
+  "description": "GitHub Actions run state pushed into Claude Code sessions as channel messages.",
+  "plugins": [
+    {
+      "name": "gh-run-tap",
+      "source": "./plugins/gh-run-tap",
+      "description": "MCP channel server that relays workflow_run events from a local gh-run-tap daemon."
+    }
+  ]
+}
