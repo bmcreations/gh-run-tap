@@ -23,6 +23,10 @@ const (
 // streamMinute is a TTL minute. Tests shorten it to reach expiry.
 var streamMinute = time.Minute
 
+// streamDrain bounds the wait for the session to stop. A reconnect blocked
+// on a stdout nobody reads never stops it; the process exits anyway.
+var streamDrain = 2 * time.Second
+
 // stream is `gh-run-tap stream` (Slice 2 spec section 4).
 func stream(ctx context.Context, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
 	fs := flag.NewFlagSet("stream", flag.ContinueOnError)
@@ -66,7 +70,11 @@ func stream(ctx context.Context, args []string, stdout, stderr io.Writer, log *s
 	defer func() {
 		// Closing the socket ends the subscription.
 		stop()
-		<-ran
+		select {
+		case <-ran:
+		case <-time.After(streamDrain):
+			log.Warn("session did not stop; exiting anyway")
+		}
 	}()
 
 	sub, err := sess.Subscribe(ctx, k, tapclient.SubOptions{TTLMinutes: *ttl})

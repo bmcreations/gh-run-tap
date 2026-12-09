@@ -124,6 +124,7 @@ func TestWaitCLIExitCodes(t *testing.T) {
 		{"no key", []string{"--repo", testkit.Repo, "--socket", missing}},
 		{"bad until", waitArgs(missing, "--until", "green")},
 		{"timeout too short", waitArgs(missing, "--timeout", "500ms")},
+		{"timeout zero", waitArgs(missing, "--timeout", "0s")},
 		{"timeout too long", waitArgs(missing, "--timeout", "2h")},
 		{"bad cursor", waitArgs(missing, "--after", "v1.!!!")},
 		{"bad duration", waitArgs(missing, "--timeout", "soon")},

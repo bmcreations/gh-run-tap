@@ -80,6 +80,9 @@ func TestWaitSettledOnCachedRuns(t *testing.T) {
 	if res2.Outcome != tapclient.OutcomeTimeout || len(res2.Changed) != 0 || len(res2.Runs) != 1 {
 		t.Fatalf("follow-up = %+v, want timeout with the run known", res2)
 	}
+	if !strings.Contains(res2.Next, "nothing is outstanding") || strings.Contains(res2.Next, "again") {
+		t.Errorf("follow-up next = %q, want nothing outstanding", res2.Next)
+	}
 	eventually(t, "wait subscriptions removed", func() bool { return h.Status().Subscriptions == 0 })
 }
 
@@ -100,7 +103,7 @@ func TestWaitRedThenSettle(t *testing.T) {
 	if red.Red != 1 || red.Pending != 1 || len(red.Changed) != 1 || red.Changed[0].RunID != 2 || red.Replay {
 		t.Errorf("wait = %+v", red)
 	}
-	if !strings.Contains(red.Next, "gh run view 2 --log-failed") {
+	if !strings.Contains(red.Next, "gh run view 2 --log-failed") || !strings.Contains(red.Next, "for the other runs") {
 		t.Errorf("next = %q", red.Next)
 	}
 
@@ -112,6 +115,22 @@ func TestWaitRedThenSettle(t *testing.T) {
 	}
 	if green.Red != 1 || green.Pending != 0 || len(green.Changed) != 1 || green.Changed[0].RunID != 1 {
 		t.Errorf("follow-up = %+v, want red 1 and only run 1 changed", green)
+	}
+}
+
+// With every known run completed, the red hint sends no follow-up call: its
+// cursor would cover everything and the call could only time out.
+func TestWaitRedNothingOutstanding(t *testing.T) {
+	path := socketPath(t)
+	_, h := startDaemon(t, path)
+	h.Ingest(ev(t, "completed.payload.json", "a1", 1, failed))
+	s := startSession(t, path, nil, nil)
+	res := waitFor(t, s, tapclient.WaitRequest{})
+	if res.Reason != tapclient.ReasonRed || res.Pending != 0 {
+		t.Fatalf("wait = %+v, want red with nothing pending", res)
+	}
+	if !strings.Contains(res.Next, "nothing is outstanding") || strings.Contains(res.Next, "again") {
+		t.Errorf("next = %q", res.Next)
 	}
 }
 

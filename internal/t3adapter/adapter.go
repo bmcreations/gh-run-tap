@@ -528,6 +528,7 @@ const (
 	sentTimeout
 	sentFailed
 	sentCancelled
+	sentClosed // --dry-run stdout reader went away
 )
 
 // send delivers the pending states as one message. stop reports that the
@@ -544,6 +545,9 @@ func (a *adapter) send(ctx context.Context, now time.Time) (code int, stop bool)
 	case sentCancelled:
 		a.log.Info("stopping on signal", "unsent_runs", len(a.pending))
 		return ExitInterrupted, true
+	case sentClosed:
+		a.log.Info("stdout closed; stopping")
+		return ExitOK, true
 	case sentOK:
 		a.log.Info("sent", "exit_code", 0, "runs", len(a.pending), "duration", took.String())
 		for _, e := range a.pending {
@@ -587,6 +591,9 @@ func (a *adapter) send(ctx context.Context, now time.Time) (code int, stop bool)
 func (a *adapter) deliver(ctx context.Context, msg string) (int, int) {
 	if a.cfg.DryRun {
 		if _, err := io.WriteString(a.cfg.Stdout, msg+"\n\n"); err != nil {
+			if errors.Is(err, syscall.EPIPE) {
+				return sentClosed, 0
+			}
 			a.log.Warn("stdout write failed", "err", err.Error())
 			return sentFailed, -1
 		}
@@ -620,8 +627,9 @@ func preflight(ctx context.Context, c Config) error {
 }
 
 // run starts the t3 child with a fixed argv, stdin, and no shell. Its
-// output is discarded. At the timeout it gets SIGTERM, and SIGKILL after
-// the grace.
+// output is discarded. The child leads its own process group; at the
+// timeout the group gets SIGTERM, and SIGKILL after the grace, so a
+// grandchild does not outlive the send.
 func run(ctx context.Context, c Config, args []string, stdin string) (int, int) {
 	sctx, cancel := context.WithTimeout(ctx, c.SendTimeout)
 	defer cancel()
@@ -629,9 +637,14 @@ func run(ctx context.Context, c Config, args []string, stdin string) (int, int) 
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stdout, cmd.Stderr = nil, nil
 	cmd.Env = c.Env
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = c.KillGrace
 	err := cmd.Run()
+	if cmd.Process != nil && sctx.Err() != nil {
+		// WaitDelay's SIGKILL reaches only the leader.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return sentCancelled, -1

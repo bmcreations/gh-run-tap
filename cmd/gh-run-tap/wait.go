@@ -31,6 +31,11 @@ func waitCmd(ctx context.Context, args []string, stdout, stderr io.Writer, log *
 	if !parse(fs, args, stderr) {
 		return exitUsage
 	}
+	if *timeout == 0 {
+		// Validate reads a zero timeout as unset and applies the default.
+		fmt.Fprintln(stderr, "gh-run-tap wait: --timeout must be 1s to 1h")
+		return exitUsage
+	}
 	req, err := tapclient.WaitRequest{Key: kf.key(), Until: *until, Timeout: *timeout, After: *after, Settle: waitSettle}.Validate()
 	if err != nil {
 		fmt.Fprintf(stderr, "gh-run-tap wait: %v\n", err)

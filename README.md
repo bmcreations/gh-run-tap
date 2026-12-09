@@ -68,7 +68,7 @@ gh-run-tap t3     --thread <id> --repo acme/app --pr 42 [--all-states] [--max-me
 
 `stream` prints one line per state, starting with its kind (`run`, `gap`, `down`, `expired`) so a workflow name cannot pass for a notice. It runs until the subscription expires, then exits 0.
 
-`wait` returns early when a run fails. It exits 0 when the runs matched with none red, 6 when any is red, 4 on timeout. The result carries a cursor; pass it to `--after` to wait for the next change. The MCP `wait` tool runs the same code.
+`wait` returns early when a run fails. It exits 0 when the runs matched with none red, 6 when any is red, 4 on timeout. The result carries a cursor; pass it to `--after` to wait for the next change. `--until settled` waits 10 s after the last state before it matches, so with a `--timeout` under 10 s only a red run can end the wait early. The MCP `wait` tool runs the same code.
 
 `t3` takes the thread from `--thread` or `GH_RUN_TAP_T3_THREAD`. Each message arrives in the thread as a turn, so it forwards `completed` states only by default, batches states that arrive within 10 s, sends up to 3 messages in a burst and then one a minute, and stops with exit 5 after `--max-messages`. It runs `t3 thread send <id> -` with the message on stdin and without `GH_RUN_TAP_SECRET` in the child's environment; `t3` keeps its own credentials. It checks the thread with `t3 thread show` before subscribing. `--dry-run` prints the messages instead of running `t3`.
 

@@ -3,10 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"io"
+	"log/slog"
 	"os"
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -285,6 +289,53 @@ func TestStreamSignals(t *testing.T) {
 		subsAre(t, h, 0)
 		clean(t, errOut.String())
 	}
+}
+
+// A signal ends stream even when a reconnect is stuck writing its gap line
+// to a stdout nobody reads.
+func TestStreamSignalWithBlockedStdout(t *testing.T) {
+	path := sockPath(t)
+	h, _ := testHub(t)
+	s := serveHub(t, path, h)
+	h.Ingest(fixture(t, "requested.payload.json", "g1", 0, nil))
+	defer func(d time.Duration) { streamDrain = d }(streamDrain)
+	streamDrain = 200 * time.Millisecond
+	w := &stuckWriter{unblock: make(chan struct{})}
+	t.Cleanup(func() { close(w.unblock) })
+	ctx, cancel := context.WithCancel(context.Background())
+	code := make(chan int, 1)
+	go func() { code <- stream(ctx, streamArgs(path), w, io.Discard, slog.New(slog.DiscardHandler)) }()
+	subsAre(t, h, 1)
+	s.Close() // the down line blocks the reader
+	eventually(t, "a blocked write", func() bool { return w.blocked.Load() })
+	eventually(t, "the old connection gone", func() bool { return h.Status().Connections == 0 })
+	serveHub(t, path, h)
+	// The reconnect now waits behind the blocked down line.
+	eventually(t, "the reconnect", func() bool { return h.Status().Connections == 1 })
+	cancel()
+	select {
+	case c := <-code:
+		if c != exitSIGINT {
+			t.Errorf("exit %d", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("stream did not exit")
+	}
+}
+
+// stuckWriter takes the first line and blocks every later write.
+type stuckWriter struct {
+	n       atomic.Int32
+	blocked atomic.Bool
+	unblock chan struct{}
+}
+
+func (w *stuckWriter) Write(p []byte) (int, error) {
+	if w.n.Add(1) > 1 {
+		w.blocked.Store(true)
+		<-w.unblock
+	}
+	return len(p), nil
 }
 
 // A10: when the reader closes stdout, the next write gets EPIPE and the

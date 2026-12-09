@@ -432,15 +432,20 @@ func (s *Session) pump(c *tapsock.Client) {
 		case tapsock.TypeGap:
 			s.mu.Lock()
 			var sinks []Sink
+			public := false
 			for _, sb := range s.subs {
 				if sb.sink != nil {
 					sinks = append(sinks, sb.sink)
+				} else {
+					public = true
 				}
 			}
 			s.mu.Unlock()
 			n := m.Dropped
 			s.emit(func() {
-				s.h.Gap(n)
+				if public {
+					s.h.Gap(n)
+				}
 				for _, k := range sinks {
 					k.Gap(n)
 				}

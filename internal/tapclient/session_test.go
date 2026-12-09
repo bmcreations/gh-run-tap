@@ -210,6 +210,7 @@ type slowDaemon struct {
 	release chan struct{}
 	conns   atomic.Int32
 	unsubs  chan string
+	gap     atomic.Bool // send a gap line after each subscribe reply
 }
 
 func startSlowDaemon(t *testing.T, path string) *slowDaemon {
@@ -243,6 +244,9 @@ func startSlowDaemon(t *testing.T, path string) *slowDaemon {
 						go func() {
 							<-d.release
 							write(`{"type":"ok","sub_id":"d1","expires_at":"` + exp + `","replayed":0}`)
+							if d.gap.Load() {
+								write(`{"type":"gap","dropped":3}`)
+							}
 						}()
 					case "unsubscribe":
 						d.unsubs <- req.SubID
@@ -253,6 +257,25 @@ func startSlowDaemon(t *testing.T, path string) *slowDaemon {
 		}
 	}()
 	return d
+}
+
+// A daemon overflow gap reaches only the subscriptions open: with only a
+// wait's private one, the public Handler hears nothing.
+func TestOverflowGapSkipsHandlerWithoutPublicSubs(t *testing.T) {
+	path := socketPath(t)
+	d := startSlowDaemon(t, path)
+	d.gap.Store(true)
+	close(d.release)
+	rec := newRec()
+	s := startSession(t, path, rec, nil)
+	res, err := tapclient.Wait(context.Background(), s, tapclient.WaitRequest{Key: shaKey, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Gap {
+		t.Errorf("wait gap = false, want true")
+	}
+	rec.none(t)
 }
 
 // A3: a caller that gives up during Subscribe gets ctx.Err() at once. The

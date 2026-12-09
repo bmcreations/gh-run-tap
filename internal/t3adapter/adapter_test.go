@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -123,6 +124,7 @@ fi
 case "$(/bin/cat "$d/mode" 2>/dev/null || echo ok)" in
   fail) exit 1 ;;
   hang) exec /bin/sleep 30 ;;
+  orphan) /bin/sleep 30 & echo $! > "$d/orphan.pid"; wait ;;
 esac
 exit 0
 `
@@ -642,6 +644,26 @@ func TestHangingSend(t *testing.T) {
 	}
 }
 
+// A timed-out send also ends the t3 child's own children.
+func TestTimeoutKillsGrandchild(t *testing.T) {
+	f := newFakeT3(t)
+	f.set(t, "mode", "orphan")
+	c := Config{T3: f.path, SendTimeout: 300 * time.Millisecond, KillGrace: 200 * time.Millisecond}
+	if res, _ := run(context.Background(), c, []string{"thread", "send", "t", "-"}, "x"); res != sentTimeout {
+		t.Fatalf("run = %d, want timeout", res)
+	}
+	b, err := os.ReadFile(filepath.Join(f.dir, "orphan.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	eventually(t, "the grandchild gone", func() bool { return syscall.Kill(pid, 0) != nil })
+}
+
 // Replays at start go out as one message; a reconnect gap becomes a
 // footer on the next message and costs none itself.
 func TestReplaysAndGap(t *testing.T) {
@@ -716,6 +738,26 @@ func TestDryRun(t *testing.T) {
 		t.Errorf("stdout %q", got)
 	}
 	clean(t, "stdout", got)
+}
+
+// --dry-run exits 0 when its stdout reader goes away, like stream.
+func TestDryRunEPIPE(t *testing.T) {
+	r := newRig(t)
+	r.cfg.DryRun, r.cfg.T3, r.cfg.Stdout = true, "", epipeWriter{}
+	r.serve()
+	r.start()
+	r.subscribed()
+	r.ingest(1, 1, nil)
+	r.clock.Advance(Window)
+	if c := r.exit(); c != ExitOK {
+		t.Errorf("exit %d, want %d", c, ExitOK)
+	}
+}
+
+type epipeWriter struct{}
+
+func (epipeWriter) Write([]byte) (int, error) {
+	return 0, &os.PathError{Op: "write", Path: "/dev/stdout", Err: syscall.EPIPE}
 }
 
 // A9: a failing preflight exits 5 and subscribes nothing.

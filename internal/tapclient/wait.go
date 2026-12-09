@@ -370,6 +370,10 @@ func (w *waiter) result(s *Session, outcome, reason string, start time.Time, sin
 	return res
 }
 
+// nothingOutstanding ends a hint when every known run has completed, so
+// the caller does not wait on a cursor that already covers them all.
+const nothingOutstanding = "Every run the daemon has seen for this key has completed; nothing is outstanding."
+
 // next is fixed text filled with validated values only.
 func (w *waiter) next(res WaitResult, firstRed int64) string {
 	again := " Call wait again with after set to cursor"
@@ -387,12 +391,16 @@ func (w *waiter) next(res WaitResult, firstRed int64) string {
 		case res.Pending > 0:
 			return strconv.Itoa(res.Pending) + " run(s) not completed yet; timeout means not yet, not failure." + again + "."
 		default:
-			return "No new run state before the timeout." + again + " to keep waiting."
+			return "No new run state before the timeout. " + nothingOutstanding
 		}
 	}
 	switch res.Reason {
 	case ReasonRed:
-		return "A run failed. Read its log with `gh run view " + strconv.FormatInt(firstRed, 10) + " --log-failed`." + again + " for the other runs."
+		failed := "A run failed. Read its log with `gh run view " + strconv.FormatInt(firstRed, 10) + " --log-failed`."
+		if res.Pending == 0 {
+			return failed + " " + nothingOutstanding
+		}
+		return failed + again + " for the other runs."
 	case UntilSettled:
 		return "Every run the daemon has seen for this key has completed. Runs GitHub has not yet requested are not visible here." + again + " to catch late ones."
 	case UntilCompleted:
