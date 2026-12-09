@@ -1,0 +1,60 @@
+version: 2
+
+# Release pipeline for gh-run-tap (docs/slice-3-onboarding-spec.md, section
+# 6.1). A v* tag runs .github/workflows/release.yml, which builds four
+# archives plus checksums.txt and updates the formula in
+# bmcreations/homebrew-tap. docs/releasing.md has the steps.
+
+project_name: gh-run-tap
+
+builds:
+  - main: ./cmd/gh-run-tap
+    binary: gh-run-tap
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos: [darwin, linux]
+    goarch: [arm64, amd64]
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs"
+      - "^test"
+      - "^chore"
+
+# brews is deprecated in GoReleaser v2 in favour of homebrew_casks. It stays
+# for now (spec choice 11.5): whether a cask installs on Linux is unverified.
+# The formula has no service block (choice 11.1): `gh-run-tap setup` writes
+# its own LaunchAgent or systemd user unit, which carries the per-machine
+# --allow-host values a fixed service argv cannot.
+brews:
+  - repository:
+      owner: bmcreations
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    commit_msg_template: "Brew formula update for gh-run-tap version {{ .Tag }}"
+    homepage: https://github.com/bmcreations/gh-run-tap
+    description: Push GitHub Actions workflow_run events to agent sessions without polling
+    license: MIT
+    install: |
+      bin.install "gh-run-tap"
+    caveats: |
+      Store the webhook secret and start the background daemon with:
+        gh-run-tap setup
+    test: |
+      assert_match version.to_s, shell_output("#{bin}/gh-run-tap version")
