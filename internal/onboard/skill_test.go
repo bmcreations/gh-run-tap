@@ -583,29 +583,58 @@ func TestSetupSkillRecordRefresh(t *testing.T) {
 
 // Uninstall removes the gh-run-tap directory setup made when the skill
 // was its only file, and leaves the directory, and the exit code, alone
-// when something else is in it.
+// when something else is in it. A gh-run-tap directory that is a symlink
+// stays, with what it points at, whether or not that is empty.
 func TestUninstallSkillDir(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		other bool
-	}{{"empty", false}, {"holds another file", true}} {
+		name        string
+		other, link bool
+	}{
+		{"empty", false, false},
+		{"holds another file", true, false},
+		{"symlink to an empty directory", false, true},
+		{"symlink to a directory with another file", true, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := configured(t, "linux")
 			if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
 				t.Fatalf("exit %d\n%s", code, h.stderr)
 			}
 			dir := filepath.Dir(h.skillFile())
+			target := dir
+			if tc.link {
+				target = filepath.Join(t.TempDir(), "skill")
+				if err := os.Rename(dir, target); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other := filepath.Join(target, "notes.md")
 			if tc.other {
-				os.WriteFile(filepath.Join(dir, "notes.md"), []byte("mine\n"), 0o644)
+				if err := os.WriteFile(other, []byte("mine\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if code := h.uninstall("--non-interactive", "--skill"); code != ExitOK {
 				t.Fatalf("exit %d\n%s", code, h.output())
 			}
-			if exists(h.skillFile()) {
+			if exists(filepath.Join(target, skills.FileName)) {
 				t.Error("skill not removed")
 			}
-			if exists(dir) != tc.other {
+			if tc.link {
+				if fi, err := os.Lstat(dir); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("symlink %s is gone: %v", dir, err)
+				}
+				if !exists(target) {
+					t.Errorf("symlink target %s is gone", target)
+				}
+			} else if exists(dir) != tc.other {
 				t.Errorf("%s exists = %v, want %v", dir, exists(dir), tc.other)
+			}
+			if tc.other && !exists(other) {
+				t.Errorf("%s is gone", other)
 			}
 			if !exists(filepath.Dir(dir)) {
 				t.Error("removed the skills root")

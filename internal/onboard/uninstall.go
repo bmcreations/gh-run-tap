@@ -312,11 +312,13 @@ func (u *uninstallRun) skills(ctx context.Context) {
 				continue
 			}
 			u.note("skill: removed %s", s.Path)
-			// setup created the gh-run-tap directory for the file. Remove
-			// it when nothing else is in it; a directory that still holds
-			// files is left as it is.
+			// Remove the gh-run-tap directory that held the file when it
+			// is now empty. rmdir(2) fails on a directory that still holds
+			// files, and with ENOTDIR on a symlink, so a symlinked
+			// directory and what it points at are left as they are.
+			// os.Remove would unlink the symlink.
 			if dir := filepath.Dir(s.Path); filepath.Base(dir) == skills.Name {
-				_ = os.Remove(dir)
+				_ = syscall.Rmdir(dir)
 			}
 		}
 	}
