@@ -57,15 +57,17 @@ jobs:
         # else fails.
         run: |
           set +e
-          out=$(goreleaser check 2>&1)
+          goreleaser check > "$RUNNER_TEMP/check.log" 2>&1
           code=$?
           set -e
+          # Strip colour codes so the matches below see plain text.
+          out=$(perl -pe 's/\e\[[0-9;]*m//g' "$RUNNER_TEMP/check.log")
           echo "$out"
           [ "$code" -eq 0 ] && exit 0
           if ! echo "$out" | grep -q 'configuration is valid, but uses deprecated properties'; then
             exit 1
           fi
-          other=$(echo "$out" | grep DEPRECATED | grep -v ' brews ' || true)
+          other=$(echo "$out" | grep DEPRECATED | grep -vE 'DEPRECATED:[[:space:]]+brews[[:space:]]' || true)
           if [ -n "$other" ]; then
             echo "deprecations other than brews:"
             echo "$other"
