@@ -78,6 +78,14 @@ const (
 type runState struct {
 	ev   *event.Event // highest attempt, highest rank seen
 	seen time.Time
+
+	// activityAt, polledAt and stuckAt are set by the poll path and the
+	// stuck notice (slice 4 spec sections 4.4 and 5). savedSeen is the seen
+	// last written to the state file, for the hourly refresh rule.
+	activityAt time.Time
+	polledAt   time.Time
+	stuckAt    time.Time
+	savedSeen  time.Time
 }
 
 type dedupeEntry struct {
@@ -134,6 +142,14 @@ type Hub struct {
 
 	nextSub int
 	subs    map[Sink][]*sub
+
+	// gen counts changes the state file must hold; savedGen is gen as of
+	// the last successful save. They differ while the hub is dirty.
+	gen      uint64
+	savedGen uint64
+	// persist is the status reply's persist object, nil until the daemon
+	// reports a load outcome.
+	persist *PersistStatus
 }
 
 // New returns an empty hub. now may be nil for time.Now.
@@ -177,8 +193,10 @@ func (h *Hub) RecordPing(hookID int64) {
 	h.mu.Unlock()
 }
 
-func runKey(e *event.Event) string {
-	return e.Repo + "#" + strconv.FormatInt(e.RunID, 10)
+func runKey(e *event.Event) string { return keyOf(e.Repo, e.RunID) }
+
+func keyOf(repo string, runID int64) string {
+	return repo + "#" + strconv.FormatInt(runID, 10)
 }
 
 // Ingest applies the dedupe set, freshness window and rank rule of spec
@@ -197,6 +215,7 @@ func (h *Hub) Ingest(e *event.Event) (Verdict, int) {
 	h.dedupe[e.Delivery] = now
 	h.dedupeLog = append(h.dedupeLog, dedupeEntry{e.Delivery, now})
 	h.pruneDedupe(now)
+	h.gen++ // a new dedupe entry, and any transition cached below
 
 	if now.Sub(e.UpdatedAt) > Freshness {
 		h.counters[CountStale]++
@@ -497,6 +516,9 @@ type Status struct {
 	Connections    int               `json:"connections"`
 	Subscriptions  int               `json:"subscriptions"`
 	CachedRuns     int               `json:"cached_runs"`
+	// Persist reports the state file (slice 4 spec section 6). It is
+	// absent from a slice 3 daemon, and older clients ignore it.
+	Persist *PersistStatus `json:"persist,omitempty"`
 }
 
 // Status returns receiver status and counters.
@@ -518,6 +540,14 @@ func (h *Hub) Status() Status {
 	}
 	for _, n := range counterNames {
 		st.Rejections[n] = h.counters[n]
+	}
+	if h.persist != nil {
+		p := *h.persist
+		if p.LastSaveAt != nil {
+			t := *p.LastSaveAt
+			p.LastSaveAt = &t
+		}
+		st.Persist = &p
 	}
 	st.Connections = len(h.subs)
 	for _, subs := range h.subs {
