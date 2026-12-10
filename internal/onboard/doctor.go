@@ -544,7 +544,8 @@ func (d *doctor) stateFile(st *hub.Status) Check {
 			parts = append(parts, "no file to load at start")
 		case hub.LoadedBad:
 			c.Status = StatusWarn
-			c.Fix = "read the log at " + d.e.logPath() + " for the reason, then remove " + p + ".bad"
+			// The daemon fixes loaded at start, so only a restart clears this.
+			c.Fix = "read the log at " + d.e.logPath() + " for the reason; restart the daemon to clear this warning, and remove " + p + ".bad if you no longer need it"
 			parts = append(parts, "the last load found an unusable file, moved it to "+p+".bad and started empty")
 		}
 		if ps.LastSaveAt != nil {

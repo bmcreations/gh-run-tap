@@ -333,7 +333,7 @@ func TestDoctorD12(t *testing.T) {
 			"ok   D12 state file: $DIR/state.json is 0600; loaded 12 runs and 80 delivery ids at start, dropped 1; last saved 40s ago\n"},
 		{"moved to .bad", good, persist(hub.PersistStatus{Loaded: hub.LoadedBad, LastSaveAt: &saved}), 0,
 			"warn D12 state file: $DIR/state.json is 0600; the last load found an unusable file, moved it to $DIR/state.json.bad and started empty; last saved 40s ago\n" +
-				"     fix: read the log at $DIR/serve.log for the reason, then remove $DIR/state.json.bad\n"},
+				"     fix: read the log at $DIR/serve.log for the reason; restart the daemon to clear this warning, and remove $DIR/state.json.bad if you no longer need it\n"},
 		{"last save failed", nil, persist(hub.PersistStatus{Loaded: hub.LoadedAbsent, SaveErrors: 3, LastSaveFailed: true}), 0,
 			"warn D12 state file: $DIR/state.json is absent; no file to load at start; the last save failed (3 failed saves since start); the daemon keeps state in memory and retries every 60s\n" +
 				"     fix: read the log at $DIR/serve.log; check free space and the mode of $DIR\n"},
