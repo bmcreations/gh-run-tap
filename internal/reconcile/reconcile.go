@@ -306,8 +306,15 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 		if r.now().Before(t.backoffUntil) {
 			continue
 		}
+		prevCycle, prevPolled := t.lastCycle, t.lastPolled
 		t.lastCycle, t.lastPolled = r.cycles, r.now()
-		if stop := r.do(ctx, it, t, budget, deadline); stop {
+		stop, cut := r.do(ctx, it, t, budget, deadline)
+		if cut {
+			// Its head_sha query did not run: it stays as overdue as it
+			// was, so it goes first in the next cycle.
+			t.lastCycle, t.lastPolled = prevCycle, prevPolled
+		}
+		if stop {
 			break
 		}
 	}
@@ -398,8 +405,10 @@ func (r *Reconciler) target(key string) *target {
 
 type budget struct{ left int }
 
-// do polls one unit of work. It reports whether the cycle must stop.
-func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, deadline time.Time) bool {
+// do polls one unit of work. It reports whether the cycle must stop, and
+// whether the budget, the deadline or a stop cut a selector off between
+// its lookup and its head_sha query.
+func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, deadline time.Time) (stop, cut bool) {
 	switch {
 	case it.run != nil:
 		path := fmt.Sprintf("repos/%s/actions/runs/%d", it.run.Repo, it.run.RunID)
@@ -410,7 +419,7 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 			complete, invalid := r.applyRuns(ctx, it.repo, []json.RawMessage{out.body}, hub.Found{})
 			if invalid > 0 {
 				r.fail(t, "bad output", reply{detail: "unexpected run body"})
-				return false
+				return out.stop, false
 			}
 			if complete {
 				r.store(path, "", out.etag)
@@ -425,7 +434,7 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 				r.log.Info("reconcile stopped polling a run GitHub no longer has", "repo", it.run.Repo, "run_id", it.run.RunID)
 			}
 		}
-		return out.stop
+		return out.stop, false
 
 	case it.sel != nil && it.sel.PR != 0:
 		path := fmt.Sprintf("repos/%s/pulls/%d", it.repo, it.sel.PR)
@@ -435,21 +444,21 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 			sha, ok := decodeSHA(out.body)
 			if !ok {
 				r.fail(t, "bad output", reply{detail: "unexpected pull request body"})
-				return false
+				return out.stop, false
 			}
 			r.store(path, "", out.etag)
 			t.headSHA = sha
 		case outNotModified:
 		case outNotFound:
 			t.backoffUntil = r.now().Add(NotFoundPause)
-			return out.stop
+			return out.stop, false
 		default:
-			return out.stop
+			return out.stop, false
 		}
 		if out.stop || t.headSHA == "" || b.left <= 0 || !r.now().Before(deadline) {
-			return out.stop
+			return out.stop, true
 		}
-		return r.headSHA(ctx, b, t, it, t.headSHA)
+		return r.headSHA(ctx, b, t, it, t.headSHA), false
 
 	case it.sel != nil:
 		sha := it.sel.SHA
@@ -462,22 +471,22 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 					full, ok := decodeSHA(out.body)
 					if !ok || !strings.HasPrefix(full, sha) {
 						r.fail(t, "bad output", reply{detail: "commit does not match the prefix"})
-						return false
+						return out.stop, false
 					}
 					t.headSHA = full
 				case outNotFound:
 					t.backoffUntil = r.now().Add(NotFoundPause)
-					return out.stop
+					return out.stop, false
 				default:
-					return out.stop
+					return out.stop, false
 				}
 				if out.stop || b.left <= 0 || !r.now().Before(deadline) {
-					return out.stop
+					return out.stop, true
 				}
 			}
 			sha = t.headSHA
 		}
-		return r.headSHA(ctx, b, t, it, sha)
+		return r.headSHA(ctx, b, t, it, sha), false
 
 	default:
 		path := fmt.Sprintf("repos/%s/actions/runs?per_page=%d", it.repo, PageSize)
@@ -492,7 +501,7 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 			list, ok := decodeList(out.body)
 			if !ok {
 				r.fail(t, "bad output", reply{detail: "unexpected run list body"})
-				return false
+				return out.stop, false
 			}
 			complete := true
 			for i := range it.wf {
@@ -512,7 +521,7 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 		} else if out.kind == outNotFound {
 			t.backoffUntil = r.now().Add(NotFoundPause)
 		}
-		return out.stop
+		return out.stop, false
 	}
 }
 
@@ -526,7 +535,7 @@ func (r *Reconciler) headSHA(ctx context.Context, b *budget, t *target, it work,
 		list, ok := decodeList(out.body)
 		if !ok {
 			r.fail(t, "bad output", reply{detail: "unexpected run list body"})
-			return false
+			return out.stop
 		}
 		if ok, _ := r.applyRuns(ctx, it.repo, list, hub.Found{Selector: it.sel}); ok {
 			r.store(path, sig, out.etag)
@@ -625,7 +634,6 @@ func (r *Reconciler) call(ctx context.Context, b *budget, t *target, path, jq, s
 	case rep.Status == http.StatusOK || rep.Status == http.StatusNotModified:
 		r.lastOK = r.now()
 		r.lastCallFail = false
-		r.pauseStreak = 0
 		t.backoff, t.backoffUntil = 0, time.Time{}
 		if r.state == StateAuth {
 			r.setState(StateOK)
@@ -638,8 +646,18 @@ func (r *Reconciler) call(ctx context.Context, b *budget, t *target, path, jq, s
 			out.etag = tag
 		}
 		if hasRemaining && remaining < QuotaFloor && hasReset {
-			r.pause(time.Unix(reset, 0), "quota under the floor", info)
+			until := time.Unix(reset, 0)
+			if now := r.now(); until.After(now) {
+				r.pauseStreak = 0
+			} else {
+				// A reset already past is no reset: back off and double.
+				until = now.Add(doubling(r.pauseStreak))
+				r.pauseStreak++
+			}
+			r.pause(until, "quota under the floor", info)
 			out.stop = true
+		} else {
+			r.pauseStreak = 0
 		}
 		return out
 
@@ -658,12 +676,10 @@ func (r *Reconciler) call(ctx context.Context, b *budget, t *target, path, jq, s
 		var until time.Time
 		if ra, ok := headerInt(rep.Header, "Retry-After"); ok {
 			until = now.Add(clamp(time.Duration(ra)*time.Second, BackoffBase, BackoffCap))
-		} else if hasRemaining && remaining == 0 && hasReset {
+		} else if hasRemaining && remaining == 0 && hasReset && time.Unix(reset, 0).Add(ResetMargin).After(now) {
 			until = time.Unix(reset, 0).Add(ResetMargin)
-			if floor := now.Add(BackoffBase); until.Before(floor) {
-				until = floor // a reset already past still pauses 60 s
-			}
 		} else {
+			// Neither header, or a reset already past: double.
 			until = now.Add(doubling(r.pauseStreak))
 			r.pauseStreak++
 		}

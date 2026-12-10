@@ -255,8 +255,10 @@ func (h *Hub) ingest(e *event.Event, now time.Time, skipFresh bool) (Verdict, in
 			return Superseded, 0
 		}
 		// Keep the PR numbers the cache already knew: a webhook can carry
-		// an empty pull_requests for a run a poll tied to a PR.
-		e.MergePRs(append(append([]int64{}, e.AllPRs()...), prev.AllPRs()...), PRsKept)
+		// an empty pull_requests for a run a poll tied to a PR. The cap
+		// limits what the cache adds, never the delivery's own list.
+		own := e.AllPRs()
+		e.MergePRs(append(append([]int64{}, own...), prev.AllPRs()...), max(PRsKept, len(own)))
 	} else {
 		h.makeRoom(now)
 	}

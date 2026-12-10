@@ -388,6 +388,23 @@ func TestETags(t *testing.T) {
 		}
 	})
 
+	t.Run("body that is not a run under the quota floor stops the cycle", func(t *testing.T) {
+		g := newRig(t)
+		low := map[string]string{"X-Ratelimit-Remaining": "10", "X-Ratelimit-Reset": strconv.FormatInt(testkit.Now.Add(time.Hour).Unix(), 10)}
+		g.gh.answer = func(_ context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+			if strings.Contains(pathOf(c), "/actions/runs/") {
+				return reply200(`[]`, low), nil
+			}
+			return reply200(`[]`, nil), nil
+		}
+		g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+		g.webhook(t, "requested.payload.json")
+		g.cycle()
+		if n := g.gh.n(); n != 1 || g.state(t) != StateRateLimited {
+			t.Errorf("%d calls, state %q; want 1 call, rate_limited", n, g.state(t))
+		}
+	})
+
 	t.Run("malformed", func(t *testing.T) {
 		for _, tag := range []string{`abc`, `"a b"`, `"` + strings.Repeat("a", 129) + `"`, "\"a\"\x00"} {
 			g := newRig(t)
@@ -503,6 +520,53 @@ func TestBudgetAndDeadline(t *testing.T) {
 	g.cycle()
 	if n := g.gh.n() - before; n != 9 {
 		t.Errorf("a cycle of 5 s calls made %d calls, want 9 (45 s)", n)
+	}
+}
+
+// A pr selector that the budget cuts off after pulls/{n} has not been
+// polled: its head_sha query still gets a turn at least every other cycle.
+func TestBudgetCutsPRSelector(t *testing.T) {
+	g := newRig(t)
+	g.sub(t, hub.SubRequest{PR: testkit.PR})
+	var runs []string
+	byPath := map[string]string{}
+	for i := range 19 {
+		raw := runJSON(t, "in_progress", g.c.now().Add(-time.Duration(i)*time.Minute),
+			func(r map[string]any) { r["id"] = 1000 + i })
+		runs = append(runs, raw)
+		byPath[fmt.Sprintf("repos/%s/actions/runs/%d", testkit.Repo, 1000+i)] = raw
+	}
+	g.gh.answer = func(_ context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+		p := pathOf(c)
+		switch {
+		case strings.Contains(p, "/pulls/"):
+			return reply200(`{"sha":"`+testkit.SHA+`"}`, nil), nil
+		case strings.Contains(p, "head_sha="):
+			return reply200("["+strings.Join(runs, ",")+"]", nil), nil
+		case byPath[p] != "":
+			return reply200(byPath[p], nil), nil
+		}
+		return reply200(`[]`, nil), nil
+	}
+	missed := 0
+	for cycle := 1; cycle <= 10; cycle++ {
+		before := g.gh.n()
+		g.cycle()
+		queried := false
+		for _, p := range g.gh.paths()[before:] {
+			if strings.Contains(p, "head_sha=") {
+				queried = true
+			}
+		}
+		if queried {
+			missed = 0
+		} else if missed++; missed > 1 {
+			t.Errorf("cycle %d: head_sha not queried for %d cycles", cycle, missed)
+		}
+		g.c.add(Interval)
+	}
+	if n := len(g.h.PollSet().Runs); n != 19 {
+		t.Errorf("%d tracked runs, want 19", n)
 	}
 }
 
@@ -722,6 +786,36 @@ func TestPauses(t *testing.T) {
 			t.Errorf("%d calls after 15 minutes, want 3", n)
 		}
 	})
+
+	// A reset already past is no reset: the pause doubles like one with
+	// neither header, under the quota floor and on a 403 alike.
+	pastReset := map[string]string{"X-Ratelimit-Reset": strconv.FormatInt(testkit.Now.Add(-time.Hour).Unix(), 10)}
+	for name, res := range map[string]func() sysexec.Result{
+		"403 with a reset already past doubles": func() sysexec.Result {
+			return response(403, map[string]string{"X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": pastReset["X-Ratelimit-Reset"]}, "")
+		},
+		"under the floor with a reset already past doubles": func() sysexec.Result {
+			return reply200(`[]`, map[string]string{"X-Ratelimit-Remaining": "10", "X-Ratelimit-Reset": pastReset["X-Ratelimit-Reset"]})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRig(t)
+			g.gh.answer = func(context.Context, sysexec.Cmd) (sysexec.Result, error) { return res(), nil }
+			g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+			for i, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
+				before := g.gh.n()
+				g.cycle()
+				if n := g.gh.n() - before; n != 1 {
+					t.Fatalf("pause %d: cycle made %d calls, want 1", i+1, n)
+				}
+				st := g.status(t)
+				if st.PausedUntil == nil || st.PausedUntil.Sub(g.c.now()) != want {
+					t.Fatalf("pause %d: paused_until %v, want now + %v", i+1, st.PausedUntil, want)
+				}
+				g.c.add(want)
+			}
+		})
+	}
 
 	t.Run("target backoff doubles and resets", func(t *testing.T) {
 		g := newRig(t)

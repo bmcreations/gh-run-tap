@@ -303,6 +303,25 @@ func TestWebhookKeepsPolledPRs(t *testing.T) {
 	}
 }
 
+// Merging the cached PRs never cuts a webhook's own list: a subscriber
+// on its 70th PR still gets the completed event.
+func TestWebhookKeepsOwnPRsPastCap(t *testing.T) {
+	h, _ := newHub()
+	s := &sink{}
+	subscribe(t, h, s, hub.SubRequest{PR: 70})
+	for _, name := range []string{"requested", "completed"} {
+		body := testkit.Mutate(t, testkit.Fixture(t, name+".payload.json"), func(p map[string]any) {
+			testkit.Run(p)["pull_requests"] = manyPRs(70)
+		})
+		if v, _ := h.Ingest(ev(t, body)); v != hub.Delivered {
+			t.Fatalf("%s: %v", name, v)
+		}
+	}
+	if got := s.lines(); len(got) != 2 {
+		t.Errorf("subscriber on PR 70 got %d lines, want 2", len(got))
+	}
+}
+
 // A cached run past RunTTL that no sweep has removed yet counts as
 // uncached, so a poll can track it again instead of being superseded by it.
 func TestApplyPolledExpiredEntry(t *testing.T) {
