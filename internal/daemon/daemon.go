@@ -75,19 +75,7 @@ func Start(cfg Config) (*Daemon, error) {
 		log = slog.Default()
 	}
 
-	// The state loads before the listeners open, so the first delivery
-	// already meets the restored dedupe set.
 	h := hub.New(cfg.Now)
-	if cfg.StatePath == "" {
-		h.SetPersist(hub.PersistStatus{Loaded: hub.LoadedOff})
-	} else {
-		uid := os.Getuid()
-		if cfg.hooks.uid != nil {
-			uid = *cfg.hooks.uid
-		}
-		h.SetPersist(loadState(cfg.StatePath, uid, h, log))
-	}
-
 	ln, err := receiver.Listen(cfg.Port)
 	if err != nil {
 		return nil, fmt.Errorf("listen on 127.0.0.1:%d: %w", cfg.Port, err)
@@ -102,6 +90,20 @@ func Start(cfg Config) (*Daemon, error) {
 	if err != nil {
 		ln.Close()
 		return nil, fmt.Errorf("socket %s: %w", cfg.SocketPath, err)
+	}
+
+	// tapsock.Listen has checked the directory and taken the instance
+	// lock, so a second daemon fails above without touching a live
+	// daemon's files. Nothing is served until the Serve calls below, so
+	// the first delivery still meets the restored dedupe set.
+	if cfg.StatePath == "" {
+		h.SetPersist(hub.PersistStatus{Loaded: hub.LoadedOff})
+	} else {
+		uid := os.Getuid()
+		if cfg.hooks.uid != nil {
+			uid = *cfg.hooks.uid
+		}
+		h.SetPersist(loadState(cfg.StatePath, uid, h, log))
 	}
 	d := &Daemon{
 		Hub:  h,

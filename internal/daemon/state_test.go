@@ -249,6 +249,83 @@ func TestStateLoadBad(t *testing.T) {
 			t.Errorf("state.json.bad = %q, %v; want the second file", b, err)
 		}
 	})
+
+	// A rename cannot put a directory over a file, or anything over a
+	// non-empty directory. The old .bad goes first, so the file still moves
+	// aside and the shutdown snapshot still lands.
+	for _, c := range []struct {
+		name       string
+		state, bad func(t *testing.T, path string)
+	}{
+		{"directory over an old .bad file",
+			func(t *testing.T, p string) { mkdir(t, p) },
+			func(t *testing.T, p string) { write(t, p, []byte(`{"v":2}`), 0o600) }},
+		{"file over an old non-empty .bad directory",
+			func(t *testing.T, p string) { write(t, p, []byte(`{"v":2}`), 0o600) },
+			func(t *testing.T, p string) { mkdir(t, p); write(t, filepath.Join(p, "x"), nil, 0o600) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			state := stateIn(t)
+			c.state(t, state)
+			c.bad(t, state+".bad")
+			log := &logBuf{}
+			d := startState(t, state, testkit.Clock(testkit.Now), log, daemon.Hooks{})
+			if p := persist(t, d); p.Loaded != hub.LoadedBad {
+				t.Errorf("loaded = %q", p.Loaded)
+			}
+			if n := log.count("moved aside, starting empty"); n != 1 {
+				t.Errorf("want one moved-aside line: %s", log)
+			}
+			if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("state.json still there: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if fi, err := os.Lstat(state); err != nil || !fi.Mode().IsRegular() {
+				t.Errorf("state.json after the shutdown snapshot: %v, %v", fi, err)
+			}
+		})
+	}
+}
+
+func mkdir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A second Start against a socket another daemon holds fails before it
+// reads or moves anything: the live daemon's temp file and a state.json
+// the second one would reject both stay where they are.
+func TestStartLeavesHeldStateAlone(t *testing.T) {
+	state := stateIn(t)
+	first := startState(t, state, testkit.Clock(testkit.Now), &logBuf{}, daemon.Hooks{})
+	tmp := state + ".tmp-live"
+	write(t, tmp, []byte("{"), 0o600)
+	write(t, state, []byte(`{"v":2}`), 0o600)
+
+	second, err := daemon.Start(daemon.WithHooks(daemon.Config{
+		Secret:     testkit.Secret,
+		SocketPath: first.SocketPath(),
+		StatePath:  state,
+		Logger:     (&logBuf{}).logger(),
+		Now:        testkit.Clock(testkit.Now),
+	}, daemon.Hooks{Tick: never}))
+	if err == nil {
+		second.Close()
+		t.Fatal("a second Start on a held socket succeeded")
+	}
+	if _, err := os.Lstat(tmp); err != nil {
+		t.Errorf("the live daemon's temp file: %v", err)
+	}
+	if b, err := os.ReadFile(state); err != nil || string(b) != `{"v":2}` {
+		t.Errorf("state.json = %q, %v; want it untouched", b, err)
+	}
+	if _, err := os.Lstat(state + ".bad"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("state.json.bad appeared: %v", err)
+	}
 }
 
 func write(t *testing.T, path string, b []byte, mode os.FileMode) {

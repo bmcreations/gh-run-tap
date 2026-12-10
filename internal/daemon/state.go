@@ -56,7 +56,16 @@ func loadState(path string, uid int, h *hub.Hub, log *slog.Logger) hub.PersistSt
 	}
 	if err != nil {
 		bad := path + ".bad"
-		if rerr := os.Rename(path, bad); rerr != nil {
+		rerr := os.Rename(path, bad)
+		if rerr != nil {
+			// A rename cannot replace a non-empty directory, or put a
+			// directory over a file. Clear the old .bad and try once more,
+			// or every later save fails against what is left at path.
+			if os.RemoveAll(bad) == nil {
+				rerr = os.Rename(path, bad)
+			}
+		}
+		if rerr != nil {
 			log.Warn("state file unusable, starting empty; it could not be moved aside", "path", path, "err", err.Error(), "rename_err", rerr.Error())
 		} else {
 			log.Warn("state file unusable, moved aside, starting empty", "path", path, "moved_to", bad, "err", err.Error())
