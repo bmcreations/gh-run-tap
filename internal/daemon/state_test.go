@@ -531,6 +531,58 @@ func TestShutdownHeldConnection(t *testing.T) {
 	}
 }
 
+// B24, the order of steps 1 and 2: a delivery in flight when Close starts
+// and answered 2xx while http.Shutdown drains is in the final snapshot.
+func TestShutdownSnapshotAfterIntake(t *testing.T) {
+	state := stateIn(t)
+	d := startState(t, state, testkit.Clock(testkit.Now), &logBuf{}, daemon.Hooks{Step: 5 * time.Second})
+	body := testkit.Fixture(t, "completed.payload.json")
+	nc, err := net.Dial("tcp", d.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	nc.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(nc, "POST /webhook HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nX-GitHub-Event: workflow_run\r\nX-GitHub-Delivery: during-drain\r\nX-Hub-Signature-256: %s\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n",
+		d.Addr(), testkit.Sign(testkit.Secret, body), len(body))
+	// The server sends 100 Continue once the handler reads the body, so the
+	// delivery is in flight before Close starts.
+	r := bufio.NewReader(nc)
+	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "HTTP/1.1 100") {
+		t.Fatalf("want 100 Continue, got %q, %v", line, err)
+	}
+	if _, err := r.ReadString('\n'); err != nil { // the blank line ending it
+		t.Fatal(err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- d.Close() }()
+	// Step 1 has begun once the listener refuses new connections.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		c, err := net.Dial("tcp", d.Addr().String())
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("the listener never closed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := nc.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := r.ReadString('\n'); err != nil || !strings.HasPrefix(line, "HTTP/1.1 202") {
+		t.Fatalf("want 202 for the in-flight delivery, got %q, %v", line, err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if b, err := os.ReadFile(state); err != nil || !bytes.Contains(b, []byte(`"during-drain"`)) {
+		t.Errorf("snapshot lacks the delivery answered during step 1: %s, %v", b, err)
+	}
+}
+
 // The status reply on the socket carries the persist object with the
 // spec's keys.
 func TestPersistOnTheWire(t *testing.T) {
