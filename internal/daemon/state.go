@@ -15,6 +15,7 @@ import (
 
 	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/privdir"
+	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 )
 
 // State file rules from slice 4 spec sections 3.2 to 3.4.
@@ -37,6 +38,11 @@ type hooks struct {
 	tick      <-chan time.Time
 	afterTick func()
 	step      time.Duration
+
+	// The reconciler's runner, ticker and per-cycle callback.
+	runner    sysexec.Runner
+	pollTick  <-chan time.Time
+	afterPoll func()
 }
 
 func writeState(path string, b []byte) error { return privdir.WriteFile(path, b, 0o600, true) }

@@ -7,12 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
+	"github.com/bmcreations/gh-run-tap/internal/ghapi"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 )
 
@@ -23,7 +22,7 @@ const (
 	GHTimeout = 20 * time.Second
 	// GHHost is passed on every gh call, so a GH_HOST pointing at another
 	// server never receives the secret.
-	GHHost = "github.com"
+	GHHost = ghapi.Host
 	// MaxTargets is how many --repo and --org one setup run takes.
 	MaxTargets = 10
 	// HookPageSize and HookPages bound the hook list: 300 hooks.
@@ -96,15 +95,17 @@ type ghReply struct {
 
 func (r ghReply) ok() bool { return r.status >= 200 && r.status < 300 }
 
-// ghCmd is the argv of one call. --include puts the HTTP status line on
+func (g gh) client() ghapi.Client { return ghapi.Client{Runner: g.e.Runner, Path: g.path} }
+
+func request(method, path string, body []byte) ghapi.Request {
+	return ghapi.Request{Method: method, Path: path, Body: body}
+}
+
+// cmd is the argv of one call. --include puts the HTTP status line on
 // stdout, so a 404 or 422 is read from the status and not from gh's
 // wording on stderr.
 func (g gh) cmd(method, path string, body []byte) sysexec.Cmd {
-	args := []string{"api", "--hostname", GHHost, "--method", method, "--include", path}
-	if body != nil {
-		args = append(args, "--input", "-")
-	}
-	return sysexec.Cmd{Path: g.path, Args: args, Stdin: body}
+	return g.client().Cmd(request(method, path, body))
 }
 
 // call makes one attempt. The timeout hangs off a context a signal does
@@ -112,51 +113,14 @@ func (g gh) cmd(method, path string, body []byte) sysexec.Cmd {
 func (g gh) call(ctx context.Context, method, path string, body []byte) (ghReply, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), GHTimeout)
 	defer cancel()
-	res, err := g.e.Runner.Run(ctx, g.cmd(method, path, body))
+	r, err := g.client().Do(ctx, request(method, path, body))
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ghReply{}, fmt.Errorf("gh did not finish within %v", GHTimeout)
 	}
 	if err != nil {
-		return ghReply{}, fmt.Errorf("running gh: %v", err)
+		return ghReply{}, err
 	}
-	if r, ok := parseInclude(res.Stdout); ok {
-		return r, nil
-	}
-	if m := ghStatusRE.FindSubmatch(res.Stderr); m != nil {
-		n, _ := strconv.Atoi(string(m[1]))
-		return ghReply{status: n}, nil
-	}
-	if res.ExitCode != 0 {
-		return ghReply{}, fmt.Errorf("gh exited %d: %s", res.ExitCode, firstLine(res.Stderr))
-	}
-	return ghReply{}, errors.New("gh printed no HTTP status")
-}
-
-var (
-	ghStatusLine = regexp.MustCompile(`^HTTP/[0-9.]+ ([0-9]{3})`)
-	ghStatusRE   = regexp.MustCompile(`\(HTTP ([0-9]{3})\)`)
-)
-
-// parseInclude splits gh api --include output into the status and body.
-func parseInclude(out []byte) (ghReply, bool) {
-	m := ghStatusLine.FindSubmatch(out)
-	if m == nil {
-		return ghReply{}, false
-	}
-	n, _ := strconv.Atoi(string(m[1]))
-	r := ghReply{status: n}
-	for _, sep := range [][]byte{[]byte("\r\n\r\n"), []byte("\n\n")} {
-		if i := bytes.Index(out, sep); i >= 0 {
-			r.body = out[i+len(sep):]
-			return r, true
-		}
-	}
-	return r, true
-}
-
-func firstLine(b []byte) string {
-	s, _, _ := strings.Cut(string(b), "\n")
-	return event.Sanitize(s, MaxGitHubText)
+	return ghReply{status: r.Status, body: r.Body}, nil
 }
 
 // message is GitHub's error message from a reply body, followed by the
@@ -461,6 +425,21 @@ func ghPath(e *Env) (string, error) {
 		return "", fmt.Errorf("gh resolved to %s, which is not an absolute path", p)
 	}
 	return p, nil
+}
+
+// unitGH is the --gh a unit carries: gh as LookPath returns it, so a
+// Homebrew symlink survives a gh upgrade (slice 4 spec section 4.1). It is
+// empty under --no-reconcile and when gh is not on PATH; the webhook step
+// reports a missing gh.
+func unitGH(e *Env, noReconcile bool) string {
+	if noReconcile {
+		return ""
+	}
+	p, err := ghPath(e)
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 // authOK runs gh auth status --hostname github.com.

@@ -24,12 +24,16 @@ const WaitDelay = 2 * time.Second
 
 // Cmd is one program run: an absolute path, its arguments, the bytes for
 // its stdin, and its environment. A nil Env means this process's
-// environment. Either way the child never gets SecretEnv.
+// environment. Either way the child never gets SecretEnv. MaxStdout, when
+// positive, bounds what Run keeps of stdout: it keeps MaxStdout+1 bytes,
+// so a caller can tell output that fit from output that did not, and
+// drains the rest. It bounds stderr the same way.
 type Cmd struct {
-	Path  string
-	Args  []string
-	Stdin []byte
-	Env   []string
+	Path      string
+	Args      []string
+	Stdin     []byte
+	Env       []string
+	MaxStdout int
 }
 
 // Result is what a program that ran left behind. ExitCode is its exit
@@ -69,6 +73,10 @@ func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if c.MaxStdout > 0 {
+		cmd.Stdout = &capped{buf: &stdout, n: c.MaxStdout + 1}
+		cmd.Stderr = &capped{buf: &stderr, n: c.MaxStdout + 1}
+	}
 	err := cmd.Run()
 	if cmd.Process != nil && ctx.Err() != nil {
 		// WaitDelay's SIGKILL reaches only the leader.
@@ -84,6 +92,21 @@ func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 		return res, nil
 	}
 	return res, err
+}
+
+// capped keeps the first n bytes written to it and drops the rest, while
+// reporting every write as complete so the child never blocks on a full
+// pipe.
+type capped struct {
+	buf *bytes.Buffer
+	n   int
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if room := c.n - c.buf.Len(); room > 0 {
+		c.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
 }
 
 // Environ returns env without SecretEnv.

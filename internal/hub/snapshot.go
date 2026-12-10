@@ -201,7 +201,12 @@ func (h *Hub) RefreshSeen(repo string, runID int64, polledAt, activityAt time.Ti
 	if !ok {
 		return false
 	}
-	now := h.now()
+	h.refresh(st, h.now(), polledAt, activityAt)
+	return true
+}
+
+// refresh is RefreshSeen's core, called with h.mu held.
+func (h *Hub) refresh(st *runState, now, polledAt, activityAt time.Time) {
 	st.seen = now
 	if !polledAt.IsZero() {
 		st.polledAt = polledAt.UTC()
@@ -212,7 +217,6 @@ func (h *Hub) RefreshSeen(repo string, runID int64, polledAt, activityAt time.Ti
 	if now.Sub(st.savedSeen) > SeenRefreshGrain {
 		h.gen++
 	}
-	return true
 }
 
 // ErrBadSnapshot wraps a whole-file failure: the file is not a snapshot

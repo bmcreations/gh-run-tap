@@ -101,6 +101,9 @@ type sub struct {
 	pr       int64
 	workflow string
 	expires  time.Time
+	// created is when the subscription was made, for the poll set's
+	// earliest-subscription time (slice 4 spec section 4.2).
+	created time.Time
 }
 
 func (s *sub) matches(e *event.Event, now time.Time) bool {
@@ -150,6 +153,14 @@ type Hub struct {
 	// persist is the status reply's persist object, nil until the daemon
 	// reports a load outcome.
 	persist *PersistStatus
+
+	// reconcile is the reconciler's own part of the status reply's
+	// reconcile object, nil until the daemon reports one. recovered and
+	// recoveredSinceDel are the hub's part: the poll path counts them
+	// under this lock, and RecordDelivery resets the second.
+	reconcile         *ReconcileReport
+	recovered         uint64
+	recoveredSinceDel uint64
 }
 
 // New returns an empty hub. now may be nil for time.Now.
@@ -179,6 +190,7 @@ func (h *Hub) Count(name string) {
 func (h *Hub) RecordDelivery() {
 	h.mu.Lock()
 	h.lastDel = h.now().UTC()
+	h.recoveredSinceDel = 0
 	h.mu.Unlock()
 }
 
@@ -205,8 +217,13 @@ func keyOf(repo string, runID int64) string {
 func (h *Hub) Ingest(e *event.Event) (Verdict, int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	now := h.now()
+	return h.ingest(e, h.now(), false)
+}
 
+// ingest is Ingest's core, called with h.mu held. skipFresh skips the
+// freshness window; only the poll path sets it, for a run that is still
+// pending (slice 4 spec section 4.4).
+func (h *Hub) ingest(e *event.Event, now time.Time, skipFresh bool) (Verdict, int) {
 	h.pruneDedupe(now)
 	if _, ok := h.dedupe[e.Delivery]; ok {
 		h.counters[CountDuplicate]++
@@ -217,19 +234,31 @@ func (h *Hub) Ingest(e *event.Event) (Verdict, int) {
 	h.pruneDedupe(now)
 	h.gen++ // a new dedupe entry, and any transition cached below
 
-	if now.Sub(e.UpdatedAt) > Freshness {
+	if !skipFresh && now.Sub(e.UpdatedAt) > Freshness {
 		h.counters[CountStale]++
 		return Stale, 0
 	}
 
 	key := runKey(e)
-	if st, ok := h.runs[key]; ok {
+	st, ok := h.runs[key]
+	if ok && now.Sub(st.seen) > RunTTL {
+		// Expired but not yet swept: it no longer counts as cached, so it
+		// cannot supersede a newer arrival.
+		delete(h.runs, key)
+		ok = false
+	}
+	if ok {
 		prev := st.ev
 		if e.Attempt < prev.Attempt ||
 			(e.Attempt == prev.Attempt && event.Rank(e.Action) <= event.Rank(prev.Action)) {
 			h.counters[CountSuperseded]++
 			return Superseded, 0
 		}
+		// Keep the PR numbers the cache already knew: a webhook can carry
+		// an empty pull_requests for a run a poll tied to a PR. The cap
+		// limits what the cache adds, never the delivery's own list.
+		own := e.AllPRs()
+		e.MergePRs(append(append([]int64{}, own...), prev.AllPRs()...), max(PRsKept, len(own)))
 	} else {
 		h.makeRoom(now)
 	}
@@ -373,6 +402,7 @@ func (h *Hub) Subscribe(sink Sink, r SubRequest) (Subscription, []*event.Event, 
 	}
 	h.nextSub++
 	s.id = "s" + strconv.Itoa(h.nextSub)
+	s.created = now.UTC()
 	h.subs[sink] = append(h.subs[sink], s)
 
 	var replays []*event.Event
@@ -519,6 +549,10 @@ type Status struct {
 	// Persist reports the state file (slice 4 spec section 6). It is
 	// absent from a slice 3 daemon, and older clients ignore it.
 	Persist *PersistStatus `json:"persist,omitempty"`
+	// Reconcile reports the poll path (slice 4 spec section 6). The
+	// daemon always sets it, state off included, so its absence marks a
+	// daemon older than slice 4.
+	Reconcile *ReconcileStatus `json:"reconcile,omitempty"`
 }
 
 // Status returns receiver status and counters.
@@ -549,6 +583,7 @@ func (h *Hub) Status() Status {
 		}
 		st.Persist = &p
 	}
+	st.Reconcile = h.reconcileStatus()
 	st.Connections = len(h.subs)
 	for _, subs := range h.subs {
 		st.Subscriptions += len(subs)

@@ -11,7 +11,7 @@ The design and its open questions are in [docs/spec.md](docs/spec.md) and [docs/
 
 ## Status
 
-Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: secret rotation. `setup --start-tunnel tailscale` has run only against a fake `tailscale`; the live Funnel test (slice 3 spec, M5) is still open. The daemon saves its dedupe set and run cache to `state.json` beside its socket within 60 s of a change and at shutdown, so a restart keeps replay and still drops a redelivered webhook. Subscriptions are not saved; adapters re-send them when they reconnect. The daemon makes no outbound requests.
+Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: secret rotation. `setup --start-tunnel tailscale` has run only against a fake `tailscale`; the live Funnel test (slice 3 spec, M5) is still open. The daemon saves its dedupe set and run cache to `state.json` beside its socket within 60 s of a change and at shutdown, so a restart keeps replay and still drops a redelivered webhook. Subscriptions are not saved; adapters re-send them when they reconnect. The daemon opens no network connection itself. Started with `--gh <absolute path>`, it runs `gh api` GETs every 60 s while an agent is subscribed, to find transitions whose webhook never arrived; `setup` adds the flag unless given `--no-reconcile`, and `doctor` check D11 reports the poller's state (slice 4 spec, section 4).
 
 ## Install
 
@@ -60,7 +60,7 @@ security add-generic-password -s gh-run-tap -a webhook-secret -w   # prompts for
 # Linux, or macOS when the daemon cannot reach the Keychain: the file
 (umask 077 && mkdir -p ~/.gh-run-tap && openssl rand -hex 32 > ~/.gh-run-tap/secret)
 
-gh-run-tap serve [--port 18470] [--allow-host <tunnel hostname>] [--socket ~/.gh-run-tap/tap.sock] [--log-file ~/.gh-run-tap/serve.log]
+gh-run-tap serve [--port 18470] [--allow-host <tunnel hostname>] [--socket ~/.gh-run-tap/tap.sock] [--log-file ~/.gh-run-tap/serve.log] [--gh /absolute/path/to/gh]
 ```
 
 With `--log-file`, `serve` writes its log to that file at mode 0600 instead of stderr, including the error when it cannot start. When the file would grow past 5 MiB it is renamed to `<path>.1`, replacing the previous one, so the log never takes more than about 10 MiB. A Go runtime crash goes to a file beside it: `<path>` with its `.log` suffix replaced by `.crash.log` (`serve.log` gives `serve.crash.log`), or `<path>.crash` when it has no `.log` suffix. That file is emptied on start once it is over 1 MiB.

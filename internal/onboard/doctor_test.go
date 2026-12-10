@@ -78,8 +78,9 @@ func TestDoctorPass(t *testing.T) {
 			}
 			wantStatus(t, r, "D8", StatusWarn, "no public URL")
 			wantStatus(t, r, "D12", StatusOK, "no file to load at start")
-			if len(r.Checks) != 10 {
-				t.Errorf("%d checks, want 10 (D10 needs --remote, D11 is not built yet)", len(r.Checks))
+			wantStatus(t, r, "D11", StatusOK, "idle")
+			if len(r.Checks) != 11 {
+				t.Errorf("%d checks, want 11 (D10 needs --remote)", len(r.Checks))
 			}
 		})
 	}
@@ -280,7 +281,7 @@ func TestDoctorJSON(t *testing.T) {
 	}
 	var checks []map[string]any
 	json.Unmarshal(raw["checks"], &checks)
-	ids := []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D12"}
+	ids := []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D11", "D12"}
 	if len(checks) != len(ids) {
 		t.Fatalf("%d checks", len(checks))
 	}

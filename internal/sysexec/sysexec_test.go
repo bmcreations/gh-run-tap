@@ -30,6 +30,10 @@ func TestMain(m *testing.M) {
 		os.Stdout.Write(b)
 		os.Stderr.WriteString(strings.Join(os.Environ(), "\n"))
 		os.Exit(7)
+	case "noisy":
+		// Write 100 000 bytes to stderr, exit 0.
+		os.Stderr.WriteString(strings.Repeat("e", 100_000))
+		os.Exit(0)
 	case "sleep":
 		time.Sleep(time.Minute)
 		os.Exit(0)
@@ -77,6 +81,39 @@ func TestRunPassesStdinAndExitCode(t *testing.T) {
 	}
 	if string(res.Stdout) != "hello" || res.ExitCode != 7 {
 		t.Fatalf("Run = %q, exit %d; want %q, exit 7", res.Stdout, res.ExitCode, "hello")
+	}
+}
+
+// MaxStdout keeps one byte past the cap, so the caller sees the overflow,
+// and the child still runs to its exit.
+func TestRunCapsStdout(t *testing.T) {
+	in := []byte(strings.Repeat("x", 100_000))
+	res, err := sysexec.Exec{}.Run(context.Background(), sysexec.Cmd{
+		Path:      self(t),
+		Stdin:     in,
+		Env:       []string{childEnv + "=echo"},
+		MaxStdout: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Stdout) != 1001 || res.ExitCode != 7 {
+		t.Fatalf("kept %d bytes, exit %d; want 1001, exit 7", len(res.Stdout), res.ExitCode)
+	}
+}
+
+// MaxStdout bounds stderr the same way.
+func TestRunCapsStderr(t *testing.T) {
+	res, err := sysexec.Exec{}.Run(context.Background(), sysexec.Cmd{
+		Path:      self(t),
+		Env:       []string{childEnv + "=noisy"},
+		MaxStdout: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Stderr) != 1001 || res.ExitCode != 0 {
+		t.Fatalf("kept %d bytes of stderr, exit %d; want 1001, exit 0", len(res.Stderr), res.ExitCode)
 	}
 }
 
