@@ -109,10 +109,10 @@ A subscription ends on `unsubscribe`, when its connection closes, or at its TTL.
 ### 3.4 Dedupe, ordering, replay
 
 - A delivery whose `X-GitHub-Delivery` is in the dedupe set is acknowledged and dropped.
-- State is keyed on `repo + run_id + attempt`, ranked `requested` < `in_progress` < `completed`. An event is delivered only if its rank is above the cached rank for that key. An event for an attempt lower than the highest seen for the run is dropped. This covers out-of-order delivery.
+- State is keyed on `repo + run_id`, holding the highest attempt seen and its highest-ranked state, ranked `requested` < `in_progress` < `completed`. An event is delivered only if its attempt is above the cached one, or equal with a rank above the cached rank. An event for a lower attempt is dropped. This covers out-of-order delivery.
 - An event whose `updated_at` is older than the freshness window is dropped, so an old captured delivery cannot be replayed after the caches have forgotten it.
 - On `subscribe`, the daemon sends the cached last state of each matching run, highest attempt only, with `replay: true` and its age in the line. A session that subscribes after its runs are already pending, as in the motivating case, would otherwise see nothing. At most 256 runs are replayed, the most recent by `updated_at`, oldest first (section 9).
-- All of this is in memory. Choice 10.4 lists what a daemon restart loses.
+- The dedupe set and run cache are saved to `state.json` beside the socket and restored at start (slice 4 spec §3), so a restart keeps replay and still drops a redelivery. Subscriptions are not saved; adapters re-send their own.
 
 ### 3.5 Runs that never start
 
@@ -262,7 +262,7 @@ For all three, whether the body reaches the receiver byte-identical is **Open**.
 11. The connection, subscription and queue caps each refuse or report as section 9 says. The socket is mode 0600.
 12. One manual run, recorded with the Claude Code version: an interactive session started with the development flag subscribes, a signed fixture is posted with `curl`, and the canary and the line both appear.
 
-**Slice 2+**, in proposed order: (2) Adapter 2 for T3, with `gh-run-tap stream` and the `wait` tool on the same client; (3) persistence of the dedupe set, state cache and subscriptions; (4) written tunnel recipes after the live tests of section 11; (5) `gh run list` reconciliation and a staleness line for runs with no event; (6) secret rotation, launchd, a branch filter on workflow subscriptions, GitHub Enterprise Server.
+**Slice 2+**, in proposed order: (2) Adapter 2 for T3, with `gh-run-tap stream` and the `wait` tool on the same client; (3) persistence of the dedupe set and state cache, landed in slice 4 (subscriptions stay in memory, since adapters re-send them); (4) written tunnel recipes after the live tests of section 11; (5) `gh run list` reconciliation and a staleness line for runs with no event, in slice 4; (6) secret rotation, launchd, a branch filter on workflow subscriptions, GitHub Enterprise Server.
 
 ## 9. Numeric defaults
 
@@ -278,7 +278,7 @@ Every default and threshold in this spec. "Not measured" means the value is a gu
 | Secret minimum | 32 chars | Refuses a short secret at start | The recipe generates 32 random bytes as 64 hex chars |
 | Dedupe set | 4096 ids, 24 h | 1365 runs at three deliveries each, or one delivery every 21 s for a day. The hook's real delivery rate is not measured | Under 150 KiB of GUIDs. Past it the rank rule still applies |
 | Freshness window | 24 h | A delivery whose `updated_at` is over a day old is dropped, including a deliberate late redelivery | Equals the dedupe age, so a replay is either remembered or too old |
-| Run state cache | 2048 runs, 24 h | Under 8 MiB. Covers the 1365 runs the dedupe set can hold | A subscriber gets replay for runs seen in the last day, never for runs before daemon start |
+| Run state cache | 2048 runs, 24 h | Under 8 MiB. Covers the 1365 runs the dedupe set can hold | A subscriber gets replay for runs seen in the last day, including runs restored from the state file |
 | Socket connections | 32 | 32 concurrent sessions. The next one is refused with an error | The peak session count on one machine is not measured |
 | Subscriptions per connection | 32 | At most 1024 table entries, scanned once per event | The motivating wait needed one SHA subscription |
 | Subscription TTL | 24 h default; `ttl_minutes` from 1 to 10080 (7 days) | A forgotten subscription stops sending lines after a day | Covers an overnight wait. How many lines a workflow subscription sends in a day depends on the repo's run rate, which is not measured |
@@ -291,6 +291,14 @@ Every default and threshold in this spec. "Not measured" means the value is a gu
 | Text caps | workflow 80, branch 80, title 120 | A line is at most about 340 characters | Two workflows that share their first 80 characters match the same subscription |
 | PR numbers per event | 8 | Matching still uses the full array | Bounds event size |
 | Adapter reconnect backoff | 1 s doubling to 30 s | An adapter is back within 30 s of the daemon returning | Avoids a tight loop while the daemon is down |
+| Snapshot flush interval | 60 s, only when dirty | At most 60 writes an hour; a crash loses up to 60 s of deliveries | Not measured |
+| Shutdown step deadlines | 5 s each, 3 steps | 15 s total against launchd's 30 s `ExitTimeOut` | Enforced by slice 4 check B24 |
+| State file size cap on load | 16 MiB | A larger file is moved aside. At every cap the file is 6,901,594 bytes (6.6 MiB) | Size at caps measured by B26 |
+| Seen-refresh write grain | 1 h | A run tracked with no other activity costs one snapshot write an hour | Not measured |
+| Dedupe entries persisted | 4096 (the dedupe cap) | 102 bytes each with a 64-character id, 0.4 MB | Size measured by B26 |
+| Runs persisted | 2048 (the run cache cap) | 3,165 bytes each with every field at its cap, 6.5 MB; about 600 bytes typical | Cap size measured by B26; typical size estimated |
+| PR numbers kept per run | 64 | A run tied to more PRs stops matching the rest after a restart or a poll | Not measured |
+| `state.json.bad` copies kept | 1 | One bad file at most, up to 16 MiB | n/a |
 
 None of these is zero or unbounded. These rest on inputs nobody has measured or checked: the port (collisions), body cap and header cap (real request sizes), dedupe set and run state cache (the hook's delivery rate), socket connections (peak sessions), TTL (the repo's run rate) and the repo-name limits.
 
@@ -322,7 +330,7 @@ These four are decided: all four defaults were approved before Slice 1. The opti
 
 **10.4 When persistence lands**
 
-**Decided (defaults): A, after the T3 adapter.**
+**Decided (defaults): A, after the T3 adapter.** Landed in slice 4 for the dedupe set and state cache; subscriptions stay in memory.
 
 - **A) After the T3 adapter (default).** Cost until then: a daemon restart empties the dedupe set and state cache, so replay stops and a redelivery inside 24 h is delivered twice. Adapters re-send their own subscriptions, so those survive.
 - **B) Before the T3 adapter.** Cost: headless T3 threads wait longer for the adapter they need.

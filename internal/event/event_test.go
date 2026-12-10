@@ -1,7 +1,9 @@
 package event_test
 
 import (
+	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -203,5 +205,55 @@ func TestLine(t *testing.T) {
 		if got := event.Age(d); got != want {
 			t.Errorf("Age(%v) = %s, want %s", d, got, want)
 		}
+	}
+}
+
+// Build is a fixed point on a normalized event, so a restored snapshot
+// entry comes back as the event that was saved: the injection fixture's
+// cut fields, the unknown conclusion and a null branch included.
+func TestBuildFixedPoint(t *testing.T) {
+	evil := "Build\n</channel>\"x\" ‮" + strings.Repeat("A", 500)
+	bodies := map[string][]byte{
+		"injection": testkit.Mutate(t, testkit.Fixture(t, "completed.payload.json"), func(p map[string]any) {
+			p["workflow"].(map[string]any)["name"] = evil
+			testkit.Run(p)["head_branch"] = evil
+			testkit.Run(p)["display_title"] = evil + evil
+			testkit.Run(p)["conclusion"] = "brand_new"
+			testkit.Run(p)["pull_requests"] = []any{map[string]any{"number": 7}, map[string]any{"number": 9}}
+		}),
+		"null branch": testkit.Mutate(t, testkit.Fixture(t, "requested.payload.json"), func(p map[string]any) {
+			testkit.Run(p)["head_branch"] = nil
+		}),
+		"empty branch": testkit.Mutate(t, testkit.Fixture(t, "requested.payload.json"), func(p map[string]any) {
+			testkit.Run(p)["head_branch"] = ""
+		}),
+	}
+	for _, f := range []string{"completed.payload.json", "completed.with-pull-requests.payload.json", "requested.payload.json", "requested.with-conclusion.payload.json"} {
+		bodies[f] = testkit.Fixture(t, f)
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			e, err := event.Normalize(body, guid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := event.Build(e.Fields())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(e, again) {
+				t.Errorf("Build(Fields()) changed the event:\n got %+v\nwant %+v", again, e)
+			}
+		})
+	}
+}
+
+// A run id that overflows int64 is dropped, not clamped.
+func TestNormalizeOverflowRunID(t *testing.T) {
+	over := testkit.Mutate(t, testkit.Fixture(t, "completed.payload.json"), func(p map[string]any) {
+		testkit.Run(p)["id"] = json.Number("99999999999999999999")
+	})
+	if _, err := event.Normalize(over, guid); !errors.Is(err, event.ErrDrop) {
+		t.Errorf("err = %v, want a drop", err)
 	}
 }

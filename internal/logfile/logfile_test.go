@@ -2,7 +2,6 @@ package logfile_test
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/bmcreations/gh-run-tap/internal/daemon"
 	"github.com/bmcreations/gh-run-tap/internal/logfile"
@@ -317,9 +315,7 @@ func TestRotatedDaemonLogHoldsNoSecret(t *testing.T) {
 		post(fmt.Sprintf("forged-%d", i), testkit.Sign("another-synthetic-secret-0123456789", body), "")
 		post(fmt.Sprintf("host-%d", i), testkit.Sign(testkit.Secret, body), "evil.example:443")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := d.Close(ctx); err != nil {
+	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
 	w.Close()

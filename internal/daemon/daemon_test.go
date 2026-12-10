@@ -39,9 +39,7 @@ func start(t *testing.T) *daemon.Daemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := d.Close(ctx); err != nil {
+		if err := d.Close(); err != nil {
 			t.Errorf("close: %v", err)
 		}
 	})
@@ -283,11 +281,11 @@ func TestCloseCleansUp(t *testing.T) {
 	}
 	s := subscribe(t, d, "sha", tapsock.Request{Repo: testkit.Repo, SHA: testkit.SHA})
 	addr := d.Addr().String()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := d.Close(ctx); err != nil {
+	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	select {
 	case <-s.c.Done():
 	case <-ctx.Done():

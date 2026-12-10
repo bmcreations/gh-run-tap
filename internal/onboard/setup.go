@@ -822,7 +822,7 @@ func (s *setupRun) install(ctx context.Context, u UnitSpec, want, old []byte, ha
 		if !same {
 			var err error
 			if hadOld {
-				err = writeFileAtomic(m.path, old, 0o644, false)
+				err = privdir.WriteFile(m.path, old, 0o644, false)
 			} else {
 				err = os.Remove(m.path)
 			}
@@ -846,7 +846,7 @@ func (s *setupRun) install(ctx context.Context, u UnitSpec, want, old []byte, ha
 		return s.fail("the service step failed and was rolled back: %v", cause)
 	}
 	if !same {
-		if err := writeFileAtomic(m.path, want, 0o644, false); err != nil {
+		if err := privdir.WriteFile(m.path, want, 0o644, false); err != nil {
 			return rollback(fmt.Errorf("writing %s: %v", m.path, err))
 		}
 	}

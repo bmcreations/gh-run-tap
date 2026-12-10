@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -31,8 +32,13 @@ type Config struct {
 	Port       int      // 0 picks a free port (tests)
 	AllowHosts []string // added to 127.0.0.1:<port> and localhost:<port>
 	SocketPath string
-	Logger     *slog.Logger
-	Now        func() time.Time
+	// StatePath is the state file (slice 4 spec section 3.1). Empty turns
+	// persistence off.
+	StatePath string
+	Logger    *slog.Logger
+	Now       func() time.Time
+
+	hooks hooks
 }
 
 // Daemon is a running receiver plus socket.
@@ -42,9 +48,21 @@ type Daemon struct {
 	http *http.Server
 	sock *tapsock.Server
 
-	stop chan struct{}
-	wg   sync.WaitGroup
-	errs chan error
+	log       *slog.Logger
+	statePath string
+	write     func(path string, b []byte) error
+	step      time.Duration
+
+	// saveMu serializes writes of the state file; saveFailing is true
+	// while the newest write failed.
+	saveMu      sync.Mutex
+	saveFailing bool
+
+	stop      chan struct{}
+	wg        sync.WaitGroup
+	errs      chan error
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Start validates the secret and starts both listeners.
@@ -56,6 +74,8 @@ func Start(cfg Config) (*Daemon, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+
+	h := hub.New(cfg.Now)
 	ln, err := receiver.Listen(cfg.Port)
 	if err != nil {
 		return nil, fmt.Errorf("listen on 127.0.0.1:%d: %w", cfg.Port, err)
@@ -66,19 +86,43 @@ func Start(cfg Config) (*Daemon, error) {
 		"localhost:" + strconv.Itoa(port),
 	}, cfg.AllowHosts...)
 
-	h := hub.New(cfg.Now)
 	sock, err := tapsock.Listen(cfg.SocketPath, h, log)
 	if err != nil {
 		ln.Close()
 		return nil, fmt.Errorf("socket %s: %w", cfg.SocketPath, err)
+	}
+
+	// tapsock.Listen has checked the directory and taken the instance
+	// lock, so a second daemon fails above without touching a live
+	// daemon's files. Nothing is served until the Serve calls below, so
+	// the first delivery still meets the restored dedupe set.
+	if cfg.StatePath == "" {
+		h.SetPersist(hub.PersistStatus{Loaded: hub.LoadedOff})
+	} else {
+		uid := os.Getuid()
+		if cfg.hooks.uid != nil {
+			uid = *cfg.hooks.uid
+		}
+		h.SetPersist(loadState(cfg.StatePath, uid, h, log))
 	}
 	d := &Daemon{
 		Hub:  h,
 		addr: ln.Addr(),
 		http: receiver.NewServer(receiver.NewHandler(cfg.Secret, hosts, h, log), log),
 		sock: sock,
+		log:  log,
 		stop: make(chan struct{}),
 		errs: make(chan error, 2),
+
+		statePath: cfg.StatePath,
+		write:     writeState,
+		step:      StepTimeout,
+	}
+	if cfg.hooks.write != nil {
+		d.write = cfg.hooks.write
+	}
+	if cfg.hooks.step > 0 {
+		d.step = cfg.hooks.step
 	}
 	d.wg.Add(3)
 	go func() {
@@ -106,6 +150,13 @@ func Start(cfg Config) (*Daemon, error) {
 			}
 		}
 	}()
+	if d.statePath != "" {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			d.flush(cfg.hooks.tick, cfg.hooks.afterTick)
+		}()
+	}
 	log.Info("gh-run-tap serve started", "addr", ln.Addr().String(), "socket", cfg.SocketPath, "allow_hosts", hosts)
 	return d, nil
 }
@@ -119,14 +170,75 @@ func (d *Daemon) SocketPath() string { return d.sock.Path() }
 // Errors reports a listener that stopped on its own.
 func (d *Daemon) Errors() <-chan error { return d.errs }
 
-// Close shuts both listeners down and waits for every goroutine.
-func (d *Daemon) Close(ctx context.Context) error {
+// Close shuts the daemon down in the order of slice 4 spec section 3.4,
+// giving each step its own deadline (StepTimeout) so the whole stays
+// under three of them, half of launchd's 30 s:
+//
+//  1. Stop intake: http.Shutdown lets in-flight deliveries finish. At the
+//     deadline the remaining connections are closed.
+//  2. Write the final snapshot, dirty or not, so a delivery GitHub already
+//     got a 2xx for survives the restart.
+//  3. Close the hub's sinks and the socket, and wait for every goroutine.
+//
+// A step that overruns is logged and the next one starts. Close returns
+// the first error; calling it again returns the same one.
+func (d *Daemon) Close() error {
+	d.closeOnce.Do(func() { d.closeErr = d.shutdown() })
+	return d.closeErr
+}
+
+func (d *Daemon) shutdown() error {
 	close(d.stop)
-	err := d.http.Shutdown(ctx)
-	d.Hub.Close()
-	if serr := d.sock.Close(); err == nil {
-		err = serr
+	var errs []error
+
+	// Step 1. PR C cancels the reconciler here, alongside http.Shutdown,
+	// so an in-flight gh call is killed within the same deadline.
+	if err := d.runStep("stop intake", d.http.Shutdown); err != nil {
+		errs = append(errs, err)
+		d.http.Close()
 	}
-	d.wg.Wait()
-	return err
+
+	// Step 2. Intake has stopped, so the snapshot holds every delivery
+	// the receiver answered.
+	if d.statePath != "" {
+		if err := d.runStep("final snapshot", func(context.Context) error { return d.save() }); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// Step 3.
+	if err := d.runStep("close", func(context.Context) error {
+		d.Hub.Close()
+		err := d.sock.Close()
+		d.wg.Wait()
+		return err
+	}); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errs[0]
+	}
+	return nil
+}
+
+// runStep runs f with a d.step deadline and returns at the deadline even
+// when f does not; f then finishes in the background.
+func (d *Daemon) runStep(name string, f func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), d.step)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f(ctx) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		d.log.Warn("shutdown step overran its deadline; starting the next step", "step", name, "deadline", d.step.String())
+	}
+	if err != nil {
+		return fmt.Errorf("shutdown %s: %w", name, err)
+	}
+	return nil
 }

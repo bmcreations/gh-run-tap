@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bmcreations/gh-run-tap/internal/daemon"
 	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
 )
@@ -51,8 +52,8 @@ type doctorOpts struct {
 }
 
 // Doctor runs gh-run-tap doctor with args (slice 3 spec section 5.1). It
-// is read-only and exits 0 unless a check failed. It runs D1 to D9, and
-// D10 with --remote.
+// is read-only and exits 0 unless a check failed. It runs D1 to D9, D10
+// with --remote, then D12 (slice 4 spec section 6).
 func Doctor(ctx context.Context, e *Env, args []string) int {
 	var o doctorOpts
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
@@ -118,6 +119,7 @@ func runDoctor(ctx context.Context, e *Env, o doctorOpts) Report {
 	if o.remote {
 		checks = append(checks, d.hooks(ctx))
 	}
+	checks = append(checks, d.stateFile(status))
 	rep := Report{OK: true, Checks: checks}
 	for _, c := range checks {
 		if c.Status == StatusFail {
@@ -489,4 +491,72 @@ func age(now, t time.Time) string {
 		d = 0
 	}
 	return d.Truncate(time.Second).String()
+}
+
+// D12: the daemon's state file beside its socket, and what the daemon
+// reports about its last load and save. A file the daemon would refuse to
+// load fails; a refused load or a failed save warns.
+func (d *doctor) stateFile(st *hub.Status) Check {
+	c := Check{ID: "D12", Name: "state file", Status: StatusOK}
+	p := filepath.Join(filepath.Dir(d.socket()), daemon.StateFile)
+	var parts []string
+	fi, err := os.Lstat(p)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		parts = append(parts, p+" is absent")
+	case err != nil:
+		c.Status, c.Detail = StatusFail, err.Error()
+		return c
+	case fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular():
+		c.Status, c.Fix = StatusFail, "remove "+p+"; the daemon writes a new one at its next save"
+		c.Detail = p + " is not a regular file"
+		return c
+	case owner(fi) != d.e.UID:
+		c.Status, c.Fix = StatusFail, "remove "+p+"; the daemon writes a new one at its next save"
+		c.Detail = fmt.Sprintf("%s is owned by uid %d, not %d", p, owner(fi), d.e.UID)
+		return c
+	case fi.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0o600:
+		c.Status, c.Fix = StatusFail, "chmod 600 "+p
+		c.Detail = fmt.Sprintf("%s has mode %04o, want 0600; the daemon will not load it", p, fi.Mode().Perm())
+		return c
+	default:
+		parts = append(parts, p+" is 0600")
+	}
+	var ps *hub.PersistStatus
+	if st != nil {
+		ps = st.Persist
+	}
+	switch {
+	case st == nil:
+		c.Status = StatusWarn
+		parts = append(parts, "the daemon did not answer, so its last load and save are unknown")
+	case ps == nil:
+		c.Status, c.Fix = StatusWarn, "restart the daemon"
+		parts = append(parts, "the daemon reports no state file; it started before this version")
+	case ps.Loaded == hub.LoadedOff:
+		c.Status, c.Fix = StatusWarn, "restart the daemon with gh-run-tap serve"
+		parts = append(parts, "the daemon runs without a state file, so a restart empties its dedupe set and run cache")
+	default:
+		switch ps.Loaded {
+		case hub.LoadedOK:
+			parts = append(parts, fmt.Sprintf("loaded %d runs and %d delivery ids at start, dropped %d", ps.RestoredRuns, ps.RestoredDedupe, ps.Dropped))
+		case hub.LoadedAbsent:
+			parts = append(parts, "no file to load at start")
+		case hub.LoadedBad:
+			c.Status = StatusWarn
+			// The daemon fixes loaded at start, so only a restart clears this.
+			c.Fix = "read the log at " + d.e.logPath() + " for the reason; restart the daemon to clear this warning, and remove " + p + ".bad if you no longer need it"
+			parts = append(parts, "the last load found an unusable file, moved it to "+p+".bad and started empty")
+		}
+		if ps.LastSaveAt != nil {
+			parts = append(parts, "last saved "+age(d.e.Now(), *ps.LastSaveAt)+" ago")
+		}
+		if ps.LastSaveFailed {
+			c.Status = StatusWarn
+			c.Fix = "read the log at " + d.e.logPath() + "; check free space and the mode of " + filepath.Dir(p)
+			parts = append(parts, fmt.Sprintf("the last save failed (%d failed saves since start); the daemon keeps state in memory and retries every 60s", ps.SaveErrors))
+		}
+	}
+	c.Detail = strings.Join(parts, "; ")
+	return c
 }

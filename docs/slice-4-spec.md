@@ -89,7 +89,7 @@ Non-goals:
 
 ### 3.3 Loading and recovery
 
-At start, before the listeners open:
+At start, after the socket listener has checked the directory and taken the instance lock, and before either listener serves a request:
 
 1. Remove leftover `state.json.tmp-*` files.
 2. Absent file: start empty.
@@ -278,12 +278,12 @@ The `status` reply gains two optional objects. Older clients ignore them.
 
 ```json
 "persist":   {"loaded":"ok|absent|bad|off","restored_runs":12,"restored_dedupe":80,"dropped":0,
-              "last_save_at":"…","save_errors":0},
+              "last_save_at":"…","save_errors":1,"last_save_failed":true},
 "reconcile": {"state":"ok","last_ok_at":"…","paused_until":null,"last_error":"http 401",
               "calls":412,"not_modified":380,"recovered":2,"recovered_since_delivery":0,"stuck":1}
 ```
 
-`last_error` is one of a fixed set (`http <code>`, `timeout`, `exit <n>`, `bad output`), never text from `gh`. `recovered_since_delivery` resets when a webhook delivery verifies.
+`last_save_failed` is present, and `true`, only while the newest save has failed; `save_errors` counts failed saves since start. `last_error` is one of a fixed set (`http <code>`, `timeout`, `exit <n>`, `bad output`), never text from `gh`. `recovered_since_delivery` resets when a webhook delivery verifies.
 
 | Check | OK | WARN | FAIL |
 |---|---|---|---|
@@ -363,9 +363,9 @@ Every test uses a `sysexec.Runner` fake for `gh`, a fake clock and temp director
 |---|---|---|---|
 | Snapshot flush interval | 60 s, only when dirty | At most 60 writes an hour; a crash loses up to 60 s of deliveries | Not measured |
 | Shutdown step deadlines | 5 s each, 3 steps | 15 s total against launchd's 30 s `ExitTimeOut` | Not measured; B24 enforces it |
-| State file size cap on load | 16 MiB | A larger file is moved aside. Estimated full size is 1.5 MB typical, 5.4 MB with every field at its cap | Estimate; B26 measures it |
-| Dedupe entries persisted | 4096 (existing cap) | About 75 bytes each, 0.3 MB | Estimate |
-| Runs persisted | 2048 (existing cap) | About 600 bytes each typical, 1.2 MB. This repo has 41 runs in total, about 25 KB | Estimate; run count measured 2026-12-09 |
+| State file size cap on load | 16 MiB | A larger file is moved aside. With every field at its cap the file is 6,901,594 bytes (6.6 MiB), 41% of the cap; typical size is about 1.5 MB | At caps measured by B26; typical size estimated |
+| Dedupe entries persisted | 4096 (existing cap) | 102 bytes each with a 64-character id, 0.4 MB | Measured by B26 at the id cap |
+| Runs persisted | 2048 (existing cap) | About 600 bytes each typical, 1.2 MB; 3,165 bytes each with every field at its cap, 6.5 MB. This repo has 41 runs in total, about 25 KB | Typical size estimated; cap size measured by B26; run count measured 2026-12-09 |
 | PR numbers kept per run | 64 | A run tied to more PRs stops matching the rest after a restart or a poll | Not measured |
 | `state.json.bad` copies kept | 1 | One bad file at most, up to 16 MiB | n/a |
 | Poll interval | 60 s | Equal to the API's `max-age=60`. A missed transition is found within 60 s plus rotation | Header measured 2026-12-09 |

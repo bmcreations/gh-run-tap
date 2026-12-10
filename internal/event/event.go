@@ -154,63 +154,112 @@ func Normalize(body []byte, delivery string) (*Event, error) {
 		return nil, drop("missing repository or workflow_run")
 	}
 	wr := p.WorkflowRun
-	e := &Event{Delivery: delivery}
+	f := Fields{Delivery: delivery}
+	f.Repo, _ = str(p.Repository.FullName)
+	// A value posInt refuses leaves 0 or less, which Build drops after
+	// the repo check, in the order Normalize always checked them.
+	if n, ok := posInt(wr.ID); ok {
+		f.RunID = n
+	}
+	if n, ok := posInt(wr.RunAttempt); ok {
+		f.Attempt = n
+	}
+	f.Action, _ = str(p.Action)
+	f.Conclusion, _ = str(wr.Conclusion)
+	f.Status, _ = str(wr.Status)
+	f.Trigger, _ = str(wr.Event)
+	if p.Workflow != nil {
+		f.Workflow, _ = str(p.Workflow.Name)
+	}
+	f.SHA, _ = str(wr.HeadSHA)
+	if b, ok := str(wr.HeadBranch); ok {
+		f.Branch = &b
+	}
+	f.Title, _ = str(wr.DisplayTitle)
+	for _, pr := range wr.PullRequests {
+		if n, ok := posInt(pr.Number); ok {
+			f.PRs = append(f.PRs, n)
+		}
+	}
+	f.UpdatedAt, _ = str(wr.UpdatedAt)
+	return Build(f)
+}
 
-	repo, _ := str(p.Repository.FullName)
-	e.Repo = strings.ToLower(repo)
+// Fields are a run's values before validation: what Normalize reads from a
+// webhook body, or what a restored snapshot holds. Build checks and
+// sanitizes every one, so a caller passes them as found.
+type Fields struct {
+	Delivery   string
+	Repo       string
+	RunID      int64
+	Attempt    int64
+	Action     string
+	Conclusion string // "" for null
+	Status     string
+	Trigger    string
+	Workflow   string
+	SHA        string
+	Branch     *string // nil for null
+	Title      string
+	PRs        []int64
+	UpdatedAt  string // RFC 3339
+}
+
+// Build validates and sanitizes f into an Event, applying the rules
+// Normalize applies to a webhook. An already normalized event's fields
+// build the same event again. Any error wraps ErrDrop.
+func Build(f Fields) (*Event, error) {
+	if !guidRe.MatchString(f.Delivery) {
+		return nil, drop("delivery id")
+	}
+	e := &Event{Delivery: f.Delivery}
+	e.Repo = strings.ToLower(f.Repo)
 	if !ValidRepo(e.Repo) {
 		return nil, drop("repo")
 	}
-	var ok bool
-	if e.RunID, ok = posInt(wr.ID); !ok {
+	if f.RunID <= 0 {
 		return nil, drop("run id")
 	}
-	if e.Attempt, ok = posInt(wr.RunAttempt); !ok {
+	if f.Attempt <= 0 {
 		return nil, drop("run attempt")
 	}
-	e.Action, _ = str(p.Action)
+	e.RunID, e.Attempt = f.RunID, f.Attempt
+	e.Action = f.Action
 	if Rank(e.Action) == 0 {
 		return nil, drop("action")
 	}
 	// Conclusion is keyed on the action, not on status: a requested
 	// delivery that carries a conclusion still reports none.
 	if e.Action == "completed" {
-		c, _ := str(wr.Conclusion)
+		c := f.Conclusion
 		if !conclusions[c] {
 			c = "unknown"
 		}
 		e.Conclusion = &c
 	}
-	e.Status = token(wr.Status)
-	e.Trigger = token(wr.Event)
-
-	name := ""
-	if p.Workflow != nil {
-		name, _ = str(p.Workflow.Name)
-	}
-	if e.Workflow = Sanitize(name, WorkflowCap); e.Workflow == "" {
+	e.Status = tokenOf(f.Status)
+	e.Trigger = tokenOf(f.Trigger)
+	if e.Workflow = Sanitize(f.Workflow, WorkflowCap); e.Workflow == "" {
 		e.Workflow = "unknown"
 	}
-	if e.SHA, _ = str(wr.HeadSHA); !shaRe.MatchString(e.SHA) {
+	if e.SHA = f.SHA; !shaRe.MatchString(e.SHA) {
 		return nil, drop("head sha")
 	}
-	if b, ok := str(wr.HeadBranch); ok {
-		b = Sanitize(b, BranchCap)
+	if f.Branch != nil {
+		b := Sanitize(*f.Branch, BranchCap)
 		e.Branch = &b
 	}
-	title, _ := str(wr.DisplayTitle)
-	e.Title = Sanitize(title, TitleCap)
+	e.Title = Sanitize(f.Title, TitleCap)
 
 	e.PRs = []int64{}
-	for _, pr := range wr.PullRequests {
-		if n, ok := posInt(pr.Number); ok {
+	for _, n := range f.PRs {
+		if n > 0 {
 			e.allPRs = append(e.allPRs, n)
 		}
 	}
 	e.PRs = append(e.PRs, e.allPRs[:min(len(e.allPRs), MaxPRs)]...)
 
-	up, _ := str(wr.UpdatedAt)
-	t, err := time.Parse(time.RFC3339, up)
+	t, err := time.Parse(time.RFC3339, f.UpdatedAt)
 	if err != nil {
 		return nil, drop("updated_at")
 	}
@@ -220,8 +269,31 @@ func Normalize(body []byte, delivery string) (*Event, error) {
 	return e, nil
 }
 
-func token(raw json.RawMessage) string {
-	if s, ok := str(raw); ok && tokenRe.MatchString(s) {
+// Fields returns e's values in the form Build takes, with every pull
+// request number. Build(e.Fields()) gives e back.
+func (e *Event) Fields() Fields {
+	f := Fields{
+		Delivery: e.Delivery, Repo: e.Repo, RunID: e.RunID, Attempt: e.Attempt,
+		Action: e.Action, Status: e.Status, Trigger: e.Trigger, Workflow: e.Workflow,
+		SHA: e.SHA, Title: e.Title, PRs: append([]int64(nil), e.allPRs...),
+		UpdatedAt: e.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if e.Conclusion != nil {
+		f.Conclusion = *e.Conclusion
+	}
+	if e.Branch != nil {
+		b := *e.Branch
+		f.Branch = &b
+	}
+	return f
+}
+
+// ValidDelivery reports whether s fits the X-GitHub-Delivery pattern
+// Normalize accepts.
+func ValidDelivery(s string) bool { return guidRe.MatchString(s) }
+
+func tokenOf(s string) string {
+	if tokenRe.MatchString(s) {
 		return s
 	}
 	return "unknown"

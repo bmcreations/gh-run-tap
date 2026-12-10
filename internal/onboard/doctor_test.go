@@ -3,12 +3,15 @@ package onboard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bmcreations/gh-run-tap/internal/daemon"
 	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
 	"github.com/bmcreations/gh-run-tap/internal/tapsock"
@@ -74,8 +77,9 @@ func TestDoctorPass(t *testing.T) {
 				wantStatus(t, r, "D3", StatusOK, h.secretPath())
 			}
 			wantStatus(t, r, "D8", StatusWarn, "no public URL")
-			if len(r.Checks) != 9 {
-				t.Errorf("%d checks, want 9 (D10 needs --remote)", len(r.Checks))
+			wantStatus(t, r, "D12", StatusOK, "no file to load at start")
+			if len(r.Checks) != 10 {
+				t.Errorf("%d checks, want 10 (D10 needs --remote, D11 is not built yet)", len(r.Checks))
 			}
 		})
 	}
@@ -276,7 +280,8 @@ func TestDoctorJSON(t *testing.T) {
 	}
 	var checks []map[string]any
 	json.Unmarshal(raw["checks"], &checks)
-	if len(checks) != 9 {
+	ids := []string{"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D12"}
+	if len(checks) != len(ids) {
 		t.Fatalf("%d checks", len(checks))
 	}
 	for i, c := range checks {
@@ -287,7 +292,7 @@ func TestDoctorJSON(t *testing.T) {
 				t.Errorf("check %d has key %q", i, k)
 			}
 		}
-		if c["id"] != "D"+string(rune('1'+i)) {
+		if c["id"] != ids[i] {
 			t.Errorf("check %d id = %v", i, c["id"])
 		}
 		for _, k := range []string{"id", "name", "status", "detail"} {
@@ -299,6 +304,121 @@ func TestDoctorJSON(t *testing.T) {
 	var ok bool
 	if err := json.Unmarshal(raw["ok"], &ok); err != nil || !ok {
 		t.Errorf("ok = %s", raw["ok"])
+	}
+}
+
+// D12 golden output for each persist state, a slice 3 daemon, a daemon
+// that does not answer, and each file the daemon would refuse to load.
+// $DIR is the socket's directory.
+func TestDoctorD12(t *testing.T) {
+	saved := testkit.Now.Add(-40 * time.Second)
+	persist := func(p hub.PersistStatus) *hub.Status {
+		return &hub.Status{Rejections: map[string]uint64{}, Persist: &p}
+	}
+	good := func(t *testing.T, p string) {
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name   string
+		file   func(t *testing.T, p string)
+		status *hub.Status // nil: the daemon does not answer
+		uid    int         // added to the harness uid
+		want   string
+	}{
+		{"absent, nothing loaded", nil, persist(hub.PersistStatus{Loaded: hub.LoadedAbsent}), 0,
+			"ok   D12 state file: $DIR/state.json is absent; no file to load at start\n"},
+		{"loaded and saved", good, persist(hub.PersistStatus{Loaded: hub.LoadedOK, RestoredRuns: 12, RestoredDedupe: 80, Dropped: 1, LastSaveAt: &saved}), 0,
+			"ok   D12 state file: $DIR/state.json is 0600; loaded 12 runs and 80 delivery ids at start, dropped 1; last saved 40s ago\n"},
+		{"moved to .bad", good, persist(hub.PersistStatus{Loaded: hub.LoadedBad, LastSaveAt: &saved}), 0,
+			"warn D12 state file: $DIR/state.json is 0600; the last load found an unusable file, moved it to $DIR/state.json.bad and started empty; last saved 40s ago\n" +
+				"     fix: read the log at $DIR/serve.log for the reason; restart the daemon to clear this warning, and remove $DIR/state.json.bad if you no longer need it\n"},
+		{"last save failed", nil, persist(hub.PersistStatus{Loaded: hub.LoadedAbsent, SaveErrors: 3, LastSaveFailed: true}), 0,
+			"warn D12 state file: $DIR/state.json is absent; no file to load at start; the last save failed (3 failed saves since start); the daemon keeps state in memory and retries every 60s\n" +
+				"     fix: read the log at $DIR/serve.log; check free space and the mode of $DIR\n"},
+		{"persistence off", nil, persist(hub.PersistStatus{Loaded: hub.LoadedOff}), 0,
+			"warn D12 state file: $DIR/state.json is absent; the daemon runs without a state file, so a restart empties its dedupe set and run cache\n" +
+				"     fix: restart the daemon with gh-run-tap serve\n"},
+		{"slice 3 daemon", good, &hub.Status{Rejections: map[string]uint64{}}, 0,
+			"warn D12 state file: $DIR/state.json is 0600; the daemon reports no state file; it started before this version\n" +
+				"     fix: restart the daemon\n"},
+		{"daemon down", good, nil, 0,
+			"warn D12 state file: $DIR/state.json is 0600; the daemon did not answer, so its last load and save are unknown\n"},
+		{"mode 0644", func(t *testing.T, p string) { good(t, p); os.Chmod(p, 0o644) }, persist(hub.PersistStatus{Loaded: hub.LoadedOK}), 0,
+			"fail D12 state file: $DIR/state.json has mode 0644, want 0600; the daemon will not load it\n" +
+				"     fix: chmod 600 $DIR/state.json\n"},
+		{"mode 0400", func(t *testing.T, p string) { good(t, p); os.Chmod(p, 0o400) }, persist(hub.PersistStatus{Loaded: hub.LoadedOK}), 0,
+			"fail D12 state file: $DIR/state.json has mode 0400, want 0600; the daemon will not load it\n" +
+				"     fix: chmod 600 $DIR/state.json\n"},
+		{"another owner", good, persist(hub.PersistStatus{Loaded: hub.LoadedOK}), 1,
+			"fail D12 state file: $DIR/state.json is owned by uid $UID, not $OTHER\n" +
+				"     fix: remove $DIR/state.json; the daemon writes a new one at its next save\n"},
+		{"symlink", func(t *testing.T, p string) {
+			target := filepath.Join(t.TempDir(), "real.json")
+			good(t, target)
+			if err := os.Symlink(target, p); err != nil {
+				t.Fatal(err)
+			}
+		}, persist(hub.PersistStatus{Loaded: hub.LoadedOK}), 0,
+			"fail D12 state file: $DIR/state.json is not a regular file\n" +
+				"     fix: remove $DIR/state.json; the daemon writes a new one at its next save\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := configured(t, "linux")
+			d := &doctor{e: h.env}
+			d.st, _, _ = readState(h.env.statePath(), h.env.UID)
+			dir := filepath.Dir(d.socket())
+			if c.file != nil {
+				c.file(t, filepath.Join(dir, "state.json"))
+			}
+			h.env.Probe = func(context.Context, string) (*hub.Status, error) {
+				if c.status == nil {
+					return nil, errors.New("connection refused")
+				}
+				return c.status, nil
+			}
+			uid := h.env.UID
+			r := h.report()
+			if c.uid != 0 {
+				d12 := &doctor{e: h.env, st: d.st}
+				h.env.UID = uid + c.uid
+				r = Report{Checks: []Check{d12.stateFile(c.status)}}
+				h.env.UID = uid
+			}
+			var b strings.Builder
+			Report{Checks: []Check{check(t, r, "D12")}}.writeText(&b)
+			got := strings.ReplaceAll(b.String(), dir, "$DIR")
+			want := strings.NewReplacer("$UID", strconv.Itoa(uid), "$OTHER", strconv.Itoa(uid+c.uid)).Replace(c.want)
+			if got != want {
+				t.Errorf("got\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
+}
+
+// D12 failing makes doctor exit non-zero; a warning does not.
+func TestDoctorD12Exit(t *testing.T) {
+	h := configured(t, "linux")
+	d := &doctor{e: h.env}
+	d.st, _, _ = readState(h.env.statePath(), h.env.UID)
+	p := filepath.Join(filepath.Dir(d.socket()), "state.json")
+	if err := os.WriteFile(p, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.doctor(); code != ExitFailed {
+		t.Errorf("exit %d with a 0644 state file, want %d", code, ExitFailed)
+	}
+	os.Chmod(p, 0o600)
+	h.env.Probe = func(context.Context, string) (*hub.Status, error) {
+		return &hub.Status{Rejections: map[string]uint64{}}, nil
+	}
+	if code := h.doctor(); code != ExitOK {
+		t.Errorf("exit %d against a slice 3 daemon, want %d", code, ExitOK)
+	}
+	if daemon.StateFile != "state.json" {
+		t.Errorf("daemon.StateFile = %q", daemon.StateFile)
 	}
 }
 

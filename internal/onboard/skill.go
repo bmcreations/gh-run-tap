@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/bmcreations/gh-run-tap/internal/privdir"
 	"github.com/bmcreations/gh-run-tap/plugins/gh-run-tap/skills"
 )
 
@@ -164,7 +165,7 @@ func (s *setupRun) skillStep(ctx context.Context) {
 			case s.o.dryRun:
 				s.plan("skill: would write %s (mode %04o)", s.e.tilde(t.path), SkillMode)
 			default:
-				if err := writeFileAtomic(t.path, body, SkillMode, false); err != nil {
+				if err := privdir.WriteFile(t.path, body, SkillMode, false); err != nil {
 					s.note("skill: writing %s failed: %v", s.e.tilde(t.path), err)
 					s.skillFailed = true
 					continue

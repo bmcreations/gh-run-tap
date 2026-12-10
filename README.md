@@ -1,6 +1,6 @@
 # gh-run-tap
 
-gh-run-tap pushes GitHub Actions `workflow_run` state changes into a running agent session, so the agent hears when a run is requested, starts and finishes instead of polling `gh run`. GitHub sends the webhook through a tunnel to a local daemon, `gh-run-tap serve`. The daemon verifies it, keeps the latest state of each run in memory and fans it out over a Unix socket to adapters:
+gh-run-tap pushes GitHub Actions `workflow_run` state changes into a running agent session, so the agent hears when a run is requested, starts and finishes instead of polling `gh run`. GitHub sends the webhook through a tunnel to a local daemon, `gh-run-tap serve`. The daemon verifies it, keeps the latest state of each run and fans it out over a Unix socket to adapters:
 
 - `gh-run-tap mcp`: a Claude Code channel server, with `subscribe`, `unsubscribe`, `list` and `wait` tools.
 - `gh-run-tap stream`: one key's run states as text or NDJSON lines, for an agent that can watch a background command.
@@ -11,7 +11,7 @@ The design and its open questions are in [docs/spec.md](docs/spec.md) and [docs/
 
 ## Status
 
-Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts and secret rotation. `setup --start-tunnel tailscale` has run only against a fake `tailscale`; the live Funnel test (slice 3 spec, M5) is still open. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
+Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: secret rotation. `setup --start-tunnel tailscale` has run only against a fake `tailscale`; the live Funnel test (slice 3 spec, M5) is still open. The daemon saves its dedupe set and run cache to `state.json` beside its socket within 60 s of a change and at shutdown, so a restart keeps replay and still drops a redelivered webhook. Subscriptions are not saved; adapters re-send them when they reconnect. The daemon makes no outbound requests.
 
 ## Install
 
