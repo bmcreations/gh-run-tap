@@ -256,7 +256,7 @@ Failure handling:
 
 `~/.gh-run-tap/setup.json`, mode 0600, written to a temp file and renamed. It is `setup`'s memory of what it did (choice 11.10), and `serve` never reads it.
 
-Fields: `v`, `secret_store`, `secret_created`, `service` (kind, unit path, binary path), `service_skipped` (set by `--no-service`), `public_url`, `allow_hosts`, `tunnel` (kind, `started_by_setup`, and for a Funnel `https_port`, `path`, `host`, `target`), `hooks` (scope, target, id, `created`), `hook_refusals` (scope and target of each hook GitHub refused with a 422, dropped once a hook is recorded for that target), `skills` (path, sha256). It holds no secret. It can hold a smee URL, hence the mode.
+Fields: `v`, `secret_store`, `secret_created`, `service` (kind, unit path, binary path), `service_skipped` (set by `--no-service`), `public_url`, `allow_hosts`, `tunnel` (kind, `started_by_setup`, and for a Funnel `https_port`, `path`, `host`, `target`), `hooks` (scope, target, id, `created`), `hook_refusals` (scope and target of each hook GitHub refused with a 422, dropped once setup creates a hook for that target or verifies one by its ping), `skills` (path, sha256). It holds no secret. It can hold a smee URL, hence the mode.
 
 ## 5. `doctor` and `uninstall`
 

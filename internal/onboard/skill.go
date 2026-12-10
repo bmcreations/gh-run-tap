@@ -299,10 +299,10 @@ func (d *doctor) skill() Check {
 	}
 	switch {
 	case pluginDiffers && c.Status == StatusOK:
-		// The plugin tracks commits and the binary embeds the skill at its
-		// release, so a plugin copy that differs is expected while another
-		// copy matches.
-		parts = append(parts, "the plugin tracks the repository and this binary embeds the skill at release")
+		// Claude Code updates the plugin only when its version changes, so
+		// the plugin's copy can come from another release than this binary.
+		// An installed copy matches this binary, so that is not a problem.
+		parts = append(parts, "the plugin's copy is from another release than this binary; Claude Code updates the plugin only when its version changes")
 	case pluginDiffers:
 		fixes = append(fixes, "the plugin and this binary are from different versions; update whichever is older")
 	}

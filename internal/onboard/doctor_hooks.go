@@ -78,7 +78,13 @@ func (d *doctor) hooks(ctx context.Context) Check {
 	c := Check{ID: "D10", Name: "hooks"}
 	status, parts, fixes := d.recordedHooks(ctx)
 	// A refusal leaves no hook to read, so it is reported after the
-	// recorded ones without a gh call.
+	// recorded ones without a gh call. The saved URL is printed only when
+	// it is valid, as D8 checks it: a hand-edited one may hold control
+	// characters or be empty.
+	posts := "that posts to the saved public URL"
+	if _, err := parsePublicURL(d.st.PublicURL); err == nil {
+		posts = "that posts to " + displayURL(d.st.PublicURL)
+	}
 	for _, r := range d.st.HookRefusals {
 		status = StatusFail
 		t := target{scope: r.Scope, name: r.Target}
@@ -87,8 +93,8 @@ func (d *doctor) hooks(ctx context.Context) Check {
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("GitHub refused the webhook on %s (HTTP 422) the last time setup tried to create one", t))
-		fixes = append(fixes, fmt.Sprintf("list the hooks with gh api --hostname %s %s/hooks, reactivate or delete any inactive one that posts to %s, then run gh-run-tap setup %s",
-			GHHost, t.api(), displayURL(d.st.PublicURL), setupFlag(t)))
+		fixes = append(fixes, fmt.Sprintf("list the hooks with gh api --hostname %s %s/hooks, reactivate or delete any inactive one %s, then run gh-run-tap setup %s",
+			GHHost, t.api(), posts, setupFlag(t)))
 	}
 	c.Status, c.Detail = status, strings.Join(parts, "; ")
 	if c.Status == StatusFail {

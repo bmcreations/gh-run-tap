@@ -309,8 +309,16 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 		verb = "created"
 	}
 	if ok {
+		// A verified hook clears a refusal from an earlier run, including
+		// when the hook is one this setup already records: a hook it
+		// created keeps its record while inactive, so reactivating it adds
+		// no record here.
+		changed := s.dropRefusal(t)
 		if !created && !s.hasHook(t, id) {
 			s.recordHook(t, id, false)
+			changed = true
+		}
+		if changed {
 			if err := s.saveState(); err != nil {
 				s.e.logf("gh-run-tap setup: %v", err)
 			}
@@ -536,13 +544,7 @@ func (s *setupRun) hasHook(t target, id int64) bool {
 // created keeps created true when a later run adopts it. It drops a
 // refusal recorded for t.
 func (s *setupRun) recordHook(t target, id int64, created bool) {
-	out := s.st.HookRefusals[:0]
-	for _, r := range s.st.HookRefusals {
-		if !sameTarget(r, t) {
-			out = append(out, r)
-		}
-	}
-	s.st.HookRefusals = out
+	s.dropRefusal(t)
 	for i, h := range s.st.Hooks {
 		if sameHook(h, t, id) {
 			s.st.Hooks[i].Created = h.Created || created
@@ -566,6 +568,20 @@ func (s *setupRun) recordRefusal(t target) bool {
 	}
 	s.st.HookRefusals = append(s.st.HookRefusals, HookRefusal{Scope: t.scope, Target: t.name})
 	return true
+}
+
+// dropRefusal drops the refusal recorded for t and reports whether there
+// was one.
+func (s *setupRun) dropRefusal(t target) bool {
+	out := s.st.HookRefusals[:0]
+	for _, r := range s.st.HookRefusals {
+		if !sameTarget(r, t) {
+			out = append(out, r)
+		}
+	}
+	dropped := len(out) < len(s.st.HookRefusals)
+	s.st.HookRefusals = out
+	return dropped
 }
 
 func (s *setupRun) dropHook(t target, id int64) {

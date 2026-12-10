@@ -649,6 +649,24 @@ func TestD10AfterRefusal(t *testing.T) {
 	}
 }
 
+// D10's Fix prints the saved URL only when it is valid: a hand-edited
+// one with control characters, or an empty one, is not printed.
+func TestD10RefusalInvalidURL(t *testing.T) {
+	for _, u := range []string{"https://hooks.example.com/web\x1b[2Jhook\n", ""} {
+		h := withURL(t)
+		st := h.state()
+		st.PublicURL = u
+		st.HookRefusals = []HookRefusal{{Scope: scopeRepo, Target: "o/r"}}
+		if err := writeState(h.statePath(), st); err != nil {
+			t.Fatal(err)
+		}
+		c := remoteD10(t, h)
+		if want := "list the hooks with gh api --hostname github.com repos/o/r/hooks, reactivate or delete any inactive one that posts to the saved public URL, then run gh-run-tap setup --repo o/r"; c.Fix != want {
+			t.Errorf("URL %q: fix = %q, want %q", u, c.Fix, want)
+		}
+	}
+}
+
 // A refusal on one target fails D10 even when another target's hook is
 // recorded and healthy.
 func TestD10RefusalBesideRecordedHook(t *testing.T) {
@@ -677,9 +695,57 @@ func TestD10RefusalBesideRecordedHook(t *testing.T) {
 	}
 }
 
+// A hook setup created, then deactivated on GitHub: a re-run keeps its
+// record, gets GitHub's 422 and records the refusal. Once the hook is
+// reactivated, the next run verifies the hook it already records and
+// clears the refusal, so D10 passes.
+func TestHookRerunCreatedReactivated(t *testing.T) {
+	h := withURL(t)
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	hs := h.state().Hooks
+	if len(hs) != 1 || !hs[0].Created {
+		t.Fatalf("hooks = %+v", hs)
+	}
+	created := hs
+	fh := h.sys.gh.hooks["repos/o/r"][0]
+	fh.Active = false
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.sys.reset()
+
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("setup with the hook inactive: exit %d\n%s", code, h.output())
+	}
+	if want := []HookRefusal{{Scope: scopeRepo, Target: "o/r"}}; !reflect.DeepEqual(h.state().HookRefusals, want) {
+		t.Errorf("refusals = %+v, want %+v", h.state().HookRefusals, want)
+	}
+	if c := remoteD10(t, h); c.Status != StatusFail {
+		t.Errorf("D10 with the hook inactive = %s %q", c.Status, c.Detail)
+	}
+
+	fh.Active = true
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.sys.reset()
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup after reactivating: exit %d\n%s", code, h.output())
+	}
+	if !reflect.DeepEqual(h.state().Hooks, created) {
+		t.Errorf("hooks = %+v, want %+v", h.state().Hooks, created)
+	}
+	if rs := h.state().HookRefusals; len(rs) != 0 {
+		t.Errorf("refusals = %+v", rs)
+	}
+	if c := remoteD10(t, h); c.Status != StatusOK {
+		t.Errorf("D10 after reactivating = %s %q", c.Status, c.Detail)
+	}
+}
+
 // GitHub refuses a hook on a URL an inactive hook holds. setup prints
 // GitHub's message, then the inactive hook's id with the commands that
-// reactivate or delete it, and records nothing.
+// reactivate or delete it. It records the refusal and no hook.
 func TestHookCreateRefusedByInactive(t *testing.T) {
 	h := withURL(t)
 	h.sys.gh.add("repos/o/r", fakeHook{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})
