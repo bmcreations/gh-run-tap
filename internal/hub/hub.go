@@ -413,10 +413,12 @@ func (h *Hub) Subscribe(sink Sink, r SubRequest) (Subscription, []*event.Event, 
 			c := st.ev.Clone()
 			c.Replay = true
 			c.SubIDs = []string{s.id}
-			if !st.stuckAt.IsZero() {
+			if !st.stuckAt.IsZero() && st.stuckNow() {
 				// A stuck entry replays as stuck, measured to now, so a
 				// subscriber that arrives after the notice still learns
-				// of it (slice 4 spec section 5.2).
+				// of it (slice 4 spec section 5.2). If a later poll
+				// moved updated_at without a transition, it replays as
+				// an ordinary state until the threshold holds again.
 				c.StuckS = st.stuckS(now)
 				if !st.polledAt.IsZero() {
 					polled := st.polledAt

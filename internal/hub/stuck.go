@@ -41,6 +41,16 @@ func (st *runState) activity() time.Time {
 	return st.ev.UpdatedAt
 }
 
+// stuckNow reports whether st's latest confirming poll still finds it
+// unchanged for at least its state's threshold. stuckAt is only the
+// once-per-state latch: updated_at can move after the notice without a
+// transition, and a replay must not then claim a stuck age below the
+// threshold.
+func (st *runState) stuckNow() bool {
+	limit := stuckThreshold(st.ev.Action)
+	return limit > 0 && !st.polledAt.IsZero() && st.polledAt.Sub(st.activity()) >= limit
+}
+
 // stuckS returns whole seconds from the run's activity to t, at least 1.
 func (st *runState) stuckS(t time.Time) int64 {
 	s := int64(t.Sub(st.activity()) / time.Second)
@@ -52,32 +62,32 @@ func (st *runState) stuckS(t time.Time) int64 {
 
 // StuckResult is what one FireStuck call did.
 type StuckResult struct {
-	// Fired counts the entries that became stuck, Deferred those that
-	// qualified past the per-cycle cap.
-	Fired, Deferred int
+	// Fired counts the notices sent, Deferred the runs that qualified
+	// past the per-cycle cap, and Unwatched the runs latched as stuck
+	// with no matching subscription: they send nothing and use no slot,
+	// and a later subscriber's replay still carries stuck_s.
+	Fired, Deferred, Unwatched int
 	// Fanout counts the connections that received a notice.
 	Fanout int
 }
 
-// FireStuck marks the runs whose latest confirming poll found them
-// unchanged for at least the threshold, and delivers one notice for each
-// to the matching subscriptions. The reconciler calls it once at the end
-// of a cycle that ended in state ok, so no notice fires while polls fail.
+// FireStuck marks the runs whose latest confirming poll, made at or after
+// since, found them unchanged for at least the threshold, and delivers one
+// notice for each to the matching subscriptions. The reconciler calls it
+// once at the end of a cycle that ended in state ok, with since set to the
+// cycle's start, so no notice fires while polls fail or from a poll made
+// in an earlier cycle.
 // A notice is a clone of the cached state with stuck_s and polled_at set;
 // it does not pass through ingest, so the dedupe set and rank check are
 // untouched (slice 4 spec section 5.2).
-func (h *Hub) FireStuck() StuckResult {
+func (h *Hub) FireStuck(since time.Time) StuckResult {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
 
 	var due []*runState
 	for _, st := range h.runs {
-		if now.Sub(st.seen) > RunTTL || !st.stuckAt.IsZero() || st.polledAt.IsZero() {
-			continue
-		}
-		limit := stuckThreshold(st.ev.Action)
-		if limit == 0 || st.polledAt.Sub(st.activity()) < limit {
+		if now.Sub(st.seen) > RunTTL || !st.stuckAt.IsZero() || st.polledAt.Before(since) || !st.stuckNow() {
 			continue
 		}
 		due = append(due, st)
@@ -91,18 +101,36 @@ func (h *Hub) FireStuck() StuckResult {
 	})
 
 	var res StuckResult
-	for i, st := range due {
-		if i >= StuckPerCycle {
+	for _, st := range due {
+		watched := h.watched(st, now)
+		if watched && res.Fired >= StuckPerCycle {
 			res.Deferred++
 			continue
 		}
 		st.stuckAt = now.UTC()
 		h.gen++
+		if !watched {
+			res.Unwatched++
+			continue
+		}
 		h.stuck++
 		res.Fired++
 		res.Fanout += h.fanStuck(st, now)
 	}
 	return res
+}
+
+// watched reports whether any subscription matches st, called with h.mu
+// held.
+func (h *Hub) watched(st *runState, now time.Time) bool {
+	for _, subs := range h.subs {
+		for _, s := range subs {
+			if s.matches(st.ev, now) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // fanStuck delivers st's notice to every connection with a matching

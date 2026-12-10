@@ -380,5 +380,10 @@ func restoreRun(raw json.RawMessage, clamp func(time.Time) time.Time) (*runState
 			*p.dst = clamp(*p.src)
 		}
 	}
+	if stuckThreshold(e.Action) == 0 || st.polledAt.IsZero() {
+		// A stuck_at the hub could not have set: a state that is never
+		// stuck, or no confirming poll.
+		st.stuckAt = time.Time{}
+	}
 	return st, true
 }

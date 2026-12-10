@@ -69,7 +69,7 @@ func TestStuckOnChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.ApplyPolled([]*event.Event{e}, hub.Found{})
-	if res := h.FireStuck(); res.Fired != 1 {
+	if res := h.FireStuck(time.Time{}); res.Fired != 1 {
 		t.Fatalf("FireStuck = %+v", res)
 	}
 	c := p.channel()

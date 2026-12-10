@@ -398,7 +398,7 @@ func stuckRun(t *testing.T, h *hub.Hub, now time.Time) {
 		t.Fatal(err)
 	}
 	h.ApplyPolled([]*event.Event{e}, hub.Found{})
-	if res := h.FireStuck(); res.Fired != 1 {
+	if res := h.FireStuck(time.Time{}); res.Fired+res.Unwatched != 1 {
 		t.Fatalf("FireStuck = %+v", res)
 	}
 }

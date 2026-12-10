@@ -59,7 +59,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	h.Ingest(ev(t, testkit.InProgress(t))) // superseded, but its id is in the dedupe set
 	c.add(20 * time.Minute)
 	h.ApplyPolled([]*event.Event{polled(t, "queued", 2, time.Date(2020, 10, 5, 16, 35, 0, 0, time.UTC), nil)}, hub.Found{})
-	if res := h.FireStuck(); res.Fired != 1 {
+	if res := h.FireStuck(time.Time{}); res.Fired+res.Unwatched != 1 {
 		t.Fatalf("FireStuck = %+v", res)
 	}
 	c.add(time.Minute)

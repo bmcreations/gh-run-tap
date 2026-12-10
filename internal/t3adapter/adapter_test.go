@@ -987,7 +987,7 @@ func (r *rig) stick(id int64) {
 		r.t.Fatal(err)
 	}
 	r.hub.ApplyPolled([]*event.Event{e}, hub.Found{})
-	if res := r.hub.FireStuck(); res.Fired != 1 {
+	if res := r.hub.FireStuck(time.Time{}); res.Fired != 1 {
 		r.t.Fatalf("FireStuck = %+v", res)
 	}
 	r.seen++
@@ -1058,5 +1058,61 @@ func TestStuckMergeOnce(t *testing.T) {
 	a.merge(stuck, testkit.Now)
 	if len(a.pending) != 1 || a.pending[0] != done {
 		t.Fatalf("pending %+v, want the completed state", a.pending)
+	}
+}
+
+// B37: a run that went stuck before t3 started is forwarded from the
+// startup replay once, with the stuck footer. The same replay after a
+// reconnect is not forwarded again.
+func TestStuckStartupReplay(t *testing.T) {
+	r := newRig(t)
+	srv, err := tapsock.Listen(r.sock, r.hub, testkit.Logger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve()
+	r.hub.Ingest(fixture(t, "requested.payload.json", "req", 7, nil))
+	r.hclock.mu.Lock()
+	r.hclock.t = r.hclock.t.Add(20 * time.Minute)
+	now := r.hclock.t
+	r.hclock.mu.Unlock()
+	raw := testkit.RESTRun(t, testkit.Fixture(t, "completed.payload.json"), func(run map[string]any) {
+		run["id"] = 7
+		run["status"] = "queued"
+		run["conclusion"] = nil
+		run["updated_at"] = now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	})
+	e, err := event.FromRun(testkit.Repo, raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.hub.ApplyPolled([]*event.Event{e}, hub.Found{})
+	if res := r.hub.FireStuck(time.Time{}); res.Unwatched != 1 {
+		t.Fatalf("FireStuck = %+v, want one unwatched latch", res)
+	}
+
+	r.start()
+	r.waitFor("the stuck replay pending", func(s Stats) bool { return s.Pending == 1 })
+	r.clock.Advance(Window)
+	r.sent(1)
+	send := r.t3.sends(t)[0]
+	if !strings.Contains(send, "requested (stuck 20m) (replay,") || !strings.HasSuffix(strings.TrimSpace(send), FooterStuck) {
+		t.Errorf("send %q", send)
+	}
+
+	srv.Close()
+	srv, err = tapsock.Listen(r.sock, r.hub, testkit.Logger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve()
+	t.Cleanup(func() { srv.Close() })
+	eventually(t, "resubscribe", func() bool { return r.hub.Status().Subscriptions == 1 })
+	r.waitFor("no second send", func(s Stats) bool { return s.Sent == 1 && s.Pending == 0 })
+	r.ingest(8, 1, nil)
+	r.clock.Advance(Window)
+	r.sent(2)
+	if s := r.t3.sends(t)[1]; strings.Contains(s, "/runs/7") || strings.Contains(s, FooterStuck) {
+		t.Errorf("send after reconnect repeats the stuck run: %q", s)
 	}
 }

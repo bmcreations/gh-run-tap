@@ -342,7 +342,7 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 		return // no stuck notice while polls fail (slice 4 spec section 5.1)
 	}
 	var res hub.StuckResult
-	if r.apply(ctx, func() { res = r.hub.FireStuck() }) && res.Fired > 0 {
+	if r.apply(ctx, func() { res = r.hub.FireStuck(now) }) && res.Fired > 0 {
 		r.log.Info("runs unchanged past the stuck threshold", "fired", res.Fired, "deferred", res.Deferred)
 	}
 }

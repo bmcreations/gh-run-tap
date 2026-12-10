@@ -316,3 +316,37 @@ func TestPreSliceCursor(t *testing.T) {
 		t.Fatalf("wait = %+v", res)
 	}
 }
+
+// A stuck notice that lands while a settled wait is open neither matches
+// the wait nor counts as a change. The settle window itself only opens once
+// every known run is completed, and a stuck notice only names a run that is
+// not, so the notice cannot fall inside it. The notice updates the run in
+// place, and the run keeps its replay flag and the replay part of its line.
+func TestWaitSettledStuckNotice(t *testing.T) {
+	path := socketPath(t)
+	clk := &clock{t: testkit.Now}
+	h := hub.New(clk.now)
+	listen(t, path, h)
+	h.Ingest(ev(t, "requested.payload.json", "a1", 1, nil))
+	h.Ingest(ev(t, "completed.payload.json", "b1", 2, nil))
+	s := startSession(t, path, nil, clk.now)
+
+	clk.set(testkit.Now.Add(20 * time.Minute))
+	later(t, h, 0, func() { stuckRun(t, h, clk.now()) })
+	res := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilSettled, Timeout: time.Second})
+	if res.Outcome != tapclient.OutcomeTimeout || len(res.Changed) != 0 || res.Pending != 1 || res.Stuck != 1 {
+		t.Fatalf("wait = %+v, want a timeout with one stuck run", res)
+	}
+	var run1 *tapclient.RunState
+	for i := range res.Runs {
+		if res.Runs[i].RunID == 1 {
+			run1 = &res.Runs[i]
+		}
+	}
+	if run1 == nil {
+		t.Fatalf("runs = %v, want run 1", ids(res.Runs))
+	}
+	if run1.StuckS != 1200 || !run1.Replay || !strings.Contains(run1.Line, " (stuck ") || !strings.Contains(run1.Line, " (replay, ") {
+		t.Errorf("run 1 = %+v, want stuck and still a replay", *run1)
+	}
+}

@@ -240,8 +240,14 @@ func (w *waiter) apply(e *event.Event, cached bool, arrival time.Time) {
 	if prev, ok := w.runs[key]; ok && !prev.mark.less(m) {
 		if prev.mark == m && e.StuckS > 0 {
 			// A stuck notice updates the run in place: it is not new and
-			// does not restart the settle window (slice 4 spec 5.4).
-			prev.e = e
+			// does not restart the settle window (slice 4 spec 5.4). Only
+			// the stuck fields move, so the known state keeps its own
+			// replay flag and the line is rebuilt from it.
+			c := prev.e.Clone()
+			c.StuckS = e.StuckS
+			c.PolledAt = e.PolledAt
+			c.Line = event.Line(c, arrival)
+			prev.e = c
 		}
 		return
 	}

@@ -20,7 +20,7 @@ func stick(t *testing.T, h *hub.Hub, clk *tclock) {
 	t.Helper()
 	clk.add(20 * time.Minute)
 	poll(t, h, "queued")
-	if res := h.FireStuck(); res.Fired != 1 {
+	if res := h.FireStuck(time.Time{}); res.Fired+res.Unwatched != 1 {
 		t.Fatalf("FireStuck = %+v", res)
 	}
 }

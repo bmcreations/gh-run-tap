@@ -65,7 +65,7 @@ func TestStuckLineDecodesAsSlice3(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.ApplyPolled([]*event.Event{polled}, hub.Found{})
-	if res := h.FireStuck(); res.Fired != 1 || len(s.got) != 2 {
+	if res := h.FireStuck(time.Time{}); res.Fired != 1 || len(s.got) != 2 {
 		t.Fatalf("FireStuck = %+v, delivered %d", res, len(s.got))
 	}
 	e := s.got[1]
