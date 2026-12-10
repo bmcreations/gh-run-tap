@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
@@ -174,10 +175,20 @@ func Parse(out []byte) (Reply, bool) {
 	return rep, true
 }
 
-// FirstLine is the first line of b, sanitized and cut to limit runes.
+// FirstLine is the first line of b, sanitized and cut to at most limit
+// bytes on a rune boundary, ending in "…" when cut.
 func FirstLine(b []byte, limit int) string {
 	s, _, _ := strings.Cut(string(b), "\n")
-	return event.Sanitize(s, limit)
+	s = event.Sanitize(s, 0)
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	const more = "…"
+	n := max(limit-len(more), 0)
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.TrimRight(s[:n], " ") + more
 }
 
 // Environment allowlist for a gh child (slice 4 spec section 4.1).

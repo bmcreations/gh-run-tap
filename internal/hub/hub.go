@@ -240,13 +240,23 @@ func (h *Hub) ingest(e *event.Event, now time.Time, skipFresh bool) (Verdict, in
 	}
 
 	key := runKey(e)
-	if st, ok := h.runs[key]; ok {
+	st, ok := h.runs[key]
+	if ok && now.Sub(st.seen) > RunTTL {
+		// Expired but not yet swept: it no longer counts as cached, so it
+		// cannot supersede a newer arrival.
+		delete(h.runs, key)
+		ok = false
+	}
+	if ok {
 		prev := st.ev
 		if e.Attempt < prev.Attempt ||
 			(e.Attempt == prev.Attempt && event.Rank(e.Action) <= event.Rank(prev.Action)) {
 			h.counters[CountSuperseded]++
 			return Superseded, 0
 		}
+		// Keep the PR numbers the cache already knew: a webhook can carry
+		// an empty pull_requests for a run a poll tied to a PR.
+		e.MergePRs(append(append([]int64{}, e.AllPRs()...), prev.AllPRs()...), PRsKept)
 	} else {
 		h.makeRoom(now)
 	}

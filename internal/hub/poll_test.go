@@ -274,6 +274,52 @@ func TestApplyPolledPRs(t *testing.T) {
 	}
 }
 
+// A webhook with an empty pull_requests keeps the PR a poll tied the run
+// to, so a pr subscriber still hears the completion.
+func TestWebhookKeepsPolledPRs(t *testing.T) {
+	h, _ := newHub()
+	byPR := &sink{}
+	subscribe(t, h, byPR, hub.SubRequest{PR: 99})
+	var sel *hub.Selector
+	for _, s := range h.PollSet().Selectors {
+		if s.PR == 99 {
+			sel = &s
+		}
+	}
+	if res := h.ApplyPolled([]*event.Event{polled(t, "queued", 1, testkit.Now, nil)}, hub.Found{Selector: sel}); res.Added != 1 {
+		t.Fatalf("poll: %+v", res)
+	}
+	noPRs := testkit.Mutate(t, testkit.Fixture(t, "completed.payload.json"), func(p map[string]any) {
+		testkit.Run(p)["pull_requests"] = []any{}
+	})
+	if v, n := h.Ingest(ev(t, noPRs)); v != hub.Delivered || n != 1 {
+		t.Fatalf("webhook: %v, fanout %d", v, n)
+	}
+	if got := byPR.lines(); len(got) != 2 {
+		t.Fatalf("pr subscriber lines %v", got)
+	}
+	if prs := byPR.got[1].PRs; len(prs) != 1 || prs[0] != 99 {
+		t.Errorf("completed PRs %v", prs)
+	}
+}
+
+// A cached run past RunTTL that no sweep has removed yet counts as
+// uncached, so a poll can track it again instead of being superseded by it.
+func TestApplyPolledExpiredEntry(t *testing.T) {
+	h, c := newHub()
+	h.Ingest(ev(t, testkit.Fixture(t, "requested.payload.json")))
+	c.add(hub.RunTTL + time.Hour)
+	s := &sink{}
+	subscribe(t, h, s, hub.SubRequest{SHA: testkit.SHA})
+	res := h.ApplyPolled([]*event.Event{polled(t, "queued", 1, c.now(), nil)}, hub.Found{Selector: shaSel(h)})
+	if res.Added != 1 || len(s.lines()) != 1 {
+		t.Fatalf("result %+v, lines %v", res, s.lines())
+	}
+	if runs := h.PollSet().Runs; len(runs) != 1 {
+		t.Errorf("tracked runs %v", runs)
+	}
+}
+
 // B30: at most NewPerSelector uncached runs per result, newest first.
 func TestApplyPolledNewCap(t *testing.T) {
 	h, _ := newHub()

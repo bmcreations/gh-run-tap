@@ -27,7 +27,7 @@ const WaitDelay = 2 * time.Second
 // environment. Either way the child never gets SecretEnv. MaxStdout, when
 // positive, bounds what Run keeps of stdout: it keeps MaxStdout+1 bytes,
 // so a caller can tell output that fit from output that did not, and
-// drains the rest.
+// drains the rest. It bounds stderr the same way.
 type Cmd struct {
 	Path      string
 	Args      []string
@@ -75,6 +75,7 @@ func (Exec) Run(ctx context.Context, c Cmd) (Result, error) {
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if c.MaxStdout > 0 {
 		cmd.Stdout = &capped{buf: &stdout, n: c.MaxStdout + 1}
+		cmd.Stderr = &capped{buf: &stderr, n: c.MaxStdout + 1}
 	}
 	err := cmd.Run()
 	if cmd.Process != nil && ctx.Err() != nil {

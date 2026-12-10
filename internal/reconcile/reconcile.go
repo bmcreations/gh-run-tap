@@ -119,12 +119,16 @@ type Reconciler struct {
 	lastCallFail bool
 	calls        uint64
 	notModified  uint64
+	cycles       int
 	targets      map[string]*target
 	etags        *etagCache
 }
 
 // target is the per-request state of one tracked run or selector.
 type target struct {
+	// lastCycle is the cycle that last polled the target (0: never), so
+	// what a cycle left over goes first in the next one.
+	lastCycle    int
 	lastPolled   time.Time
 	backoffUntil time.Time
 	backoff      time.Duration
@@ -287,6 +291,7 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 		return
 	}
 
+	r.cycles++
 	deadline := now.Add(CycleDeadline)
 	budget := &budget{left: CallsPerCycle}
 	if authCheck {
@@ -301,7 +306,7 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 		if r.now().Before(t.backoffUntil) {
 			continue
 		}
-		t.lastPolled = r.now()
+		t.lastCycle, t.lastPolled = r.cycles, r.now()
 		if stop := r.do(ctx, it, t, budget, deadline); stop {
 			break
 		}
@@ -311,6 +316,11 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 	}
 	if r.calls == before {
 		return // every target is backing off; the state stands
+	}
+	if authCheck && r.state == StateAuth {
+		// The probe did not clear auth, whatever it got back: wait the
+		// full recheck interval before the next one.
+		r.authUntil = r.now().Add(AuthRecheck)
 	}
 	switch {
 	case r.state == StateAuth || r.state == StateRateLimited && r.now().Before(r.pausedUntil):
@@ -323,9 +333,10 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 	}
 }
 
-// plan orders this cycle's work: tracked runs least recently polled
-// first, then selectors the same way. It forgets targets that left the
-// poll set.
+// plan orders this cycle's work (section 4.3): what earlier cycles left
+// over first, oldest first; within the same cycle, tracked runs before
+// selectors, each least recently polled first. It forgets targets that
+// left the poll set.
 func (r *Reconciler) plan(ps hub.PollSet) []work {
 	var runs, sels []work
 	keep := map[string]bool{}
@@ -359,18 +370,21 @@ func (r *Reconciler) plan(ps hub.PollSet) []work {
 			delete(r.targets, k)
 		}
 	}
-	order := func(list []work) {
-		sort.SliceStable(list, func(i, j int) bool {
-			a, b := r.targets[list[i].key].lastPolled, r.targets[list[j].key].lastPolled
-			if !a.Equal(b) {
-				return a.Before(b)
-			}
-			return list[i].key < list[j].key
-		})
-	}
-	order(runs)
-	order(sels)
-	return append(runs, sels...)
+	items := append(runs, sels...)
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := r.targets[items[i].key], r.targets[items[j].key]
+		if a.lastCycle != b.lastCycle {
+			return a.lastCycle < b.lastCycle
+		}
+		if ai, bi := items[i].run != nil, items[j].run != nil; ai != bi {
+			return ai
+		}
+		if !a.lastPolled.Equal(b.lastPolled) {
+			return a.lastPolled.Before(b.lastPolled)
+		}
+		return items[i].key < items[j].key
+	})
+	return items
 }
 
 func (r *Reconciler) target(key string) *target {
@@ -393,7 +407,12 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 		switch out.kind {
 		case outOK:
 			t.notFound = 0
-			if r.applyRuns(ctx, it.repo, []json.RawMessage{out.body}, hub.Found{}) {
+			complete, invalid := r.applyRuns(ctx, it.repo, []json.RawMessage{out.body}, hub.Found{})
+			if invalid > 0 {
+				r.fail(t, "bad output", reply{detail: "unexpected run body"})
+				return false
+			}
+			if complete {
 				r.store(path, "", out.etag)
 			}
 		case outNotModified:
@@ -483,7 +502,7 @@ func (r *Reconciler) do(ctx context.Context, it work, t *target, b *budget, dead
 						mine = append(mine, raw)
 					}
 				}
-				if !r.applyRuns(ctx, it.repo, mine, hub.Found{Selector: &it.wf[i]}) {
+				if ok, _ := r.applyRuns(ctx, it.repo, mine, hub.Found{Selector: &it.wf[i]}); !ok {
 					complete = false
 				}
 			}
@@ -509,7 +528,7 @@ func (r *Reconciler) headSHA(ctx context.Context, b *budget, t *target, it work,
 			r.fail(t, "bad output", reply{detail: "unexpected run list body"})
 			return false
 		}
-		if r.applyRuns(ctx, it.repo, list, hub.Found{Selector: it.sel}) {
+		if ok, _ := r.applyRuns(ctx, it.repo, list, hub.Found{Selector: it.sel}); ok {
 			r.store(path, sig, out.etag)
 		}
 	case outNotFound:
@@ -521,12 +540,13 @@ func (r *Reconciler) headSHA(ctx context.Context, b *budget, t *target, it work,
 // applyRuns builds events from raw runs and hands them to the hub. It
 // reports whether every run was taken, which is when the response's ETag
 // may be kept: a run the per-selector cap left behind must be fetched
-// again, not answered by a 304.
-func (r *Reconciler) applyRuns(ctx context.Context, repo string, raws []json.RawMessage, f hub.Found) bool {
+// again, not answered by a 304. invalid counts the runs FromRun refused.
+func (r *Reconciler) applyRuns(ctx context.Context, repo string, raws []json.RawMessage, f hub.Found) (complete bool, invalid int) {
 	evs := make([]*event.Event, 0, len(raws))
 	for _, raw := range raws {
 		e, err := event.FromRun(repo, raw, nil)
 		if err != nil {
+			invalid++
 			r.apply(ctx, func() { r.hub.Count(hub.CountInvalid) })
 			continue
 		}
@@ -534,12 +554,12 @@ func (r *Reconciler) applyRuns(ctx context.Context, repo string, raws []json.Raw
 	}
 	var res hub.PollResult
 	if !r.apply(ctx, func() { res = r.hub.ApplyPolled(evs, f) }) {
-		return false
+		return false, invalid
 	}
 	if res.Recovered > 0 || res.Added > 0 {
 		r.log.Info("reconcile found transitions no webhook delivered", "repo", repo, "recovered", res.Recovered, "added", res.Added)
 	}
-	return res.Deferred == 0
+	return res.Deferred == 0, invalid
 }
 
 // outcome kinds of one call.
@@ -640,6 +660,9 @@ func (r *Reconciler) call(ctx context.Context, b *budget, t *target, path, jq, s
 			until = now.Add(clamp(time.Duration(ra)*time.Second, BackoffBase, BackoffCap))
 		} else if hasRemaining && remaining == 0 && hasReset {
 			until = time.Unix(reset, 0).Add(ResetMargin)
+			if floor := now.Add(BackoffBase); until.Before(floor) {
+				until = floor // a reset already past still pauses 60 s
+			}
 		} else {
 			until = now.Add(doubling(r.pauseStreak))
 			r.pauseStreak++

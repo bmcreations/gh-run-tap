@@ -357,6 +357,37 @@ func TestETags(t *testing.T) {
 		}
 	})
 
+	t.Run("tracked run body that is not a run", func(t *testing.T) {
+		g := newRig(t)
+		g.gh.answer = func(_ context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+			if strings.Contains(pathOf(c), "/actions/runs/") {
+				return reply200(`[]`, map[string]string{"ETag": `W/"bad"`}), nil
+			}
+			return reply200(`[]`, nil), nil
+		}
+		g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+		g.webhook(t, "requested.payload.json")
+		g.cycle()
+		st := g.status(t)
+		if st.LastError == nil || *st.LastError != "bad output" {
+			t.Fatalf("last_error %v, want bad output", st.LastError)
+		}
+		g.c.add(Interval)
+		g.cycle()
+		var runCalls []int
+		for i, p := range g.gh.paths() {
+			if strings.Contains(p, "/actions/runs/") {
+				runCalls = append(runCalls, i)
+			}
+		}
+		if len(runCalls) != 2 {
+			t.Fatalf("tracked run polled %d times, want 2", len(runCalls))
+		}
+		if got := g.gh.ifNoneMatch(runCalls[1]); got != "" {
+			t.Errorf("ETag of a body that was not a run was kept: If-None-Match %q", got)
+		}
+	})
+
 	t.Run("malformed", func(t *testing.T) {
 		for _, tag := range []string{`abc`, `"a b"`, `"` + strings.Repeat("a", 129) + `"`, "\"a\"\x00"} {
 			g := newRig(t)
@@ -475,6 +506,64 @@ func TestBudgetAndDeadline(t *testing.T) {
 	}
 }
 
+// B32: with more tracked runs than one cycle's budget, the selectors
+// still get their turn, and every run is reached (section 4.3: what a
+// cycle leaves over goes first in the next).
+func TestBudgetRunsAndSelectors(t *testing.T) {
+	g := newRig(t)
+	other := strings.Repeat("b", 40)
+	g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+	g.sub(t, hub.SubRequest{SHA: other})
+	var runs []string
+	for i := range 25 {
+		runs = append(runs, runJSON(t, "in_progress", g.c.now().Add(-time.Duration(i)*time.Minute),
+			func(r map[string]any) { r["id"] = 1000 + i }))
+	}
+	byPath := map[string]string{}
+	for i, raw := range runs {
+		byPath[fmt.Sprintf("repos/%s/actions/runs/%d", testkit.Repo, 1000+i)] = raw
+	}
+	g.gh.answer = func(_ context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+		p := pathOf(c)
+		switch {
+		case strings.Contains(p, "head_sha="+testkit.SHA):
+			return reply200("["+strings.Join(runs, ",")+"]", nil), nil
+		case byPath[p] != "":
+			return reply200(byPath[p], nil), nil
+		}
+		return reply200(`[]`, nil), nil
+	}
+	sel := map[string]string{
+		testkit.SHA: "head_sha=" + testkit.SHA,
+		other:       "head_sha=" + other,
+	}
+	polled := map[string]bool{}
+	lastSeen := map[string]int{}
+	for cycle := 1; cycle <= 10; cycle++ {
+		before := g.gh.n()
+		g.cycle()
+		for _, p := range g.gh.paths()[before:] {
+			polled[p] = true
+			for k, q := range sel {
+				if strings.Contains(p, q) {
+					lastSeen[k] = cycle
+				}
+			}
+		}
+		for k := range sel {
+			if cycle-lastSeen[k] >= 2 {
+				t.Errorf("cycle %d: selector %s last polled in cycle %d", cycle, k[:7], lastSeen[k])
+			}
+		}
+		g.c.add(Interval)
+	}
+	for p := range byPath {
+		if !polled[p] {
+			t.Errorf("%s never polled in 10 cycles", p)
+		}
+	}
+}
+
 // B33: section 4.5 row by row.
 func TestResponseTable(t *testing.T) {
 	type check func(t *testing.T, g *rig)
@@ -489,6 +578,7 @@ func TestResponseTable(t *testing.T) {
 	}
 	reset := testkit.Now.Add(2 * time.Minute).Unix()
 	far := testkit.Now.Add(3 * time.Hour).Unix()
+	past := testkit.Now.Add(-time.Hour).Unix()
 	rows := []struct {
 		name   string
 		res    sysexec.Result
@@ -504,6 +594,8 @@ func TestResponseTable(t *testing.T) {
 			StateRateLimited, []check{paused(2*time.Minute + ResetMargin)}},
 		{"429 remaining 0 far reset", response(429, map[string]string{"X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": strconv.FormatInt(far, 10)}, ""),
 			StateRateLimited, []check{paused(time.Hour)}},
+		{"403 remaining 0 past reset", response(403, map[string]string{"X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset": strconv.FormatInt(past, 10)}, ""),
+			StateRateLimited, []check{paused(time.Minute)}},
 		{"403 neither", response(403, nil, ""), StateRateLimited, []check{paused(time.Minute)}},
 		{"200 under the floor", reply200(`[]`, map[string]string{"X-Ratelimit-Remaining": "499", "X-Ratelimit-Reset": strconv.FormatInt(reset, 10)}),
 			StateRateLimited, []check{paused(2 * time.Minute)}},
@@ -602,6 +694,32 @@ func TestPauses(t *testing.T) {
 		g.cycle()
 		if n := g.gh.n(); n != 8 {
 			t.Errorf("after recovery %d calls in all, want 8", n)
+		}
+	})
+
+	t.Run("a recheck that fails in auth waits another 15 minutes", func(t *testing.T) {
+		g := newRig(t)
+		next := response(401, nil, "")
+		g.gh.answer = func(context.Context, sysexec.Cmd) (sysexec.Result, error) { return next, nil }
+		g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+		g.cycle()
+		g.c.add(AuthRecheck)
+		next = response(500, nil, "")
+		g.cycle()
+		if n := g.gh.n(); n != 2 || g.state(t) != StateAuth {
+			t.Fatalf("recheck: %d calls, state %q; want 2 calls, auth", n, g.state(t))
+		}
+		for range 14 {
+			g.c.add(Interval)
+			g.cycle()
+		}
+		if n := g.gh.n(); n != 2 {
+			t.Fatalf("%d calls within 15 minutes of a failed recheck, want 2", n)
+		}
+		g.c.add(Interval)
+		g.cycle()
+		if n := g.gh.n(); n != 3 {
+			t.Errorf("%d calls after 15 minutes, want 3", n)
 		}
 	})
 

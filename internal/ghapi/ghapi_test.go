@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bmcreations/gh-run-tap/internal/ghapi"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
@@ -104,5 +105,16 @@ func TestEnvAllowlist(t *testing.T) {
 	}
 	if e := ghapi.Env(nil); e == nil || !slices.Contains(e, "NO_COLOR=1") {
 		t.Errorf("Env(nil) = %v; must be non-nil so the child inherits nothing", e)
+	}
+}
+
+// FirstLine cuts at a byte limit without splitting a rune.
+func TestFirstLineBytes(t *testing.T) {
+	got := ghapi.FirstLine([]byte(strings.Repeat("é", 150)+"\nsecond"), ghapi.MaxText)
+	if len(got) > ghapi.MaxText || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
+		t.Errorf("FirstLine kept %d bytes, valid %v: %q", len(got), utf8.ValidString(got), got)
+	}
+	if got := ghapi.FirstLine([]byte("short\nsecond"), ghapi.MaxText); got != "short" {
+		t.Errorf("short line %q", got)
 	}
 }
