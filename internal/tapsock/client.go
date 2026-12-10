@@ -109,7 +109,7 @@ func (c *Client) readLoop(sc *bufio.Scanner) {
 			if json.Unmarshal(sc.Bytes(), &m) == nil {
 				c.msgs <- m
 			}
-		default:
+		case TypeOK, TypeError, TypeList, TypeStatus:
 			var r Reply
 			if json.Unmarshal(sc.Bytes(), &r) != nil {
 				continue
@@ -136,6 +136,10 @@ func (c *Client) readLoop(sc *bufio.Scanner) {
 				}
 				p.ch <- r
 			}
+		default:
+			// A type this client does not know, from a newer daemon, or a
+			// hello after the first: dropped, so it cannot answer the
+			// pending request in place of its reply.
 		}
 	}
 }

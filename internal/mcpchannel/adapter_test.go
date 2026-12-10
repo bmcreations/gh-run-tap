@@ -569,8 +569,8 @@ func fakeDaemon(t *testing.T, path string, replies map[string]string) {
 // A daemon that answers subscribe with anything but an ok carrying a sub_id
 // gets a tool error, not a panic, and leaves no subscription behind.
 func TestUnexpectedSubscribeReply(t *testing.T) {
+	// A line with no known type never reaches here: tapsock.Client drops it.
 	for name, reply := range map[string]string{
-		"null":       `null`,
 		"wrong type": `{"type":"list","subscriptions":[]}`,
 		"no sub_id":  `{"type":"ok","replayed":0}`,
 	} {

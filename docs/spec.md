@@ -220,6 +220,8 @@ The path is `~/.gh-run-tap/tap.sock`, or the one `serve --socket` and `mcp --soc
 
 Unsolicited lines: `{"type":"event",…}` (section 3.1), `{"type":"gap","dropped":n}` when the connection's queue overflowed, and `{"type":"expired","sub_id":"…"}`.
 
+A client hands only `ok`, `error`, `list` and `status` lines to its pending request, and drops a line whose type it does not know.
+
 How each kind of agent consumes it:
 
 - **Claude Code**: Adapter 1.
