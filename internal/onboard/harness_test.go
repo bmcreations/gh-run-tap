@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bmcreations/gh-run-tap/internal/hub"
+	"github.com/bmcreations/gh-run-tap/internal/reconcile"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
 	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/testkit"
@@ -381,15 +382,20 @@ func (h *harness) probe(ctx context.Context, sock string) (*hub.Status, error) {
 	if !h.sys.loaded || h.sys.broken {
 		return nil, errors.New("dial unix " + sock + ": connect: no such file or directory")
 	}
-	// The fake daemon has persistence on and found no file to load.
+	// The fake daemon has persistence on and found no file to load, and
+	// runs with --gh and no subscriptions.
 	absent := &hub.PersistStatus{Loaded: hub.LoadedAbsent}
+	idle := &hub.ReconcileStatus{State: reconcile.StateIdle}
 	if h.sys.gh.hub == nil {
-		return &hub.Status{StartedAt: h.sys.startedAt, Rejections: map[string]uint64{}, Persist: absent}, nil
+		return &hub.Status{StartedAt: h.sys.startedAt, Rejections: map[string]uint64{}, Persist: absent, Reconcile: idle}, nil
 	}
 	st := h.sys.gh.hub.Status()
 	st.StartedAt = h.sys.startedAt
 	if st.Persist == nil {
 		st.Persist = absent
+	}
+	if st.Reconcile == nil {
+		st.Reconcile = idle
 	}
 	return &st, nil
 }

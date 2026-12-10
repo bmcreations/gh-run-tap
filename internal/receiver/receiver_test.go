@@ -277,6 +277,8 @@ func TestEventOutcomes(t *testing.T) {
 		{"verified non-JSON", req{body: []byte("not json")}, 400, "bad_json"},
 		{"invalid payload", req{body: []byte(`{"action":"completed"}`)}, 202, "invalid_payload"},
 		{"bad delivery id", req{guid: "<script>", body: testkit.Fixture(t, "completed.payload.json")}, 202, "invalid_payload"},
+		// B39: the poll path's delivery ids are reserved.
+		{"poll delivery id", req{guid: "poll-30433642-1-3", body: testkit.Fixture(t, "completed.payload.json")}, 202, "invalid_payload"},
 	}
 	for _, c := range cases {
 		before := hb.Status().Rejections[c.counter]

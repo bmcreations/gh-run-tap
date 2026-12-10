@@ -1,6 +1,10 @@
 package daemon
 
-import "time"
+import (
+	"time"
+
+	"github.com/bmcreations/gh-run-tap/internal/sysexec"
+)
 
 // Hooks replace the clock-driven and OS-facing parts of a daemon in tests.
 type Hooks struct {
@@ -14,11 +18,18 @@ type Hooks struct {
 	AfterTick func()
 	// Step replaces StepTimeout.
 	Step time.Duration
+	// Runner replaces sysexec.Exec for gh calls.
+	Runner sysexec.Runner
+	// PollTick drives the reconciler in place of its Interval ticker.
+	PollTick <-chan time.Time
+	// AfterPoll runs after each reconcile cycle.
+	AfterPoll func()
 }
 
 // WithHooks returns cfg with h applied.
 func WithHooks(cfg Config, h Hooks) Config {
-	cfg.hooks = hooks{uid: h.UID, write: h.Write, tick: h.Tick, afterTick: h.AfterTick, step: h.Step}
+	cfg.hooks = hooks{uid: h.UID, write: h.Write, tick: h.Tick, afterTick: h.AfterTick, step: h.Step,
+		runner: h.Runner, pollTick: h.PollTick, afterPoll: h.AfterPoll}
 	return cfg
 }
 

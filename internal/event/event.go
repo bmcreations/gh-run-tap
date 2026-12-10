@@ -146,6 +146,12 @@ func Normalize(body []byte, delivery string) (*Event, error) {
 	if !guidRe.MatchString(delivery) {
 		return nil, drop("delivery id")
 	}
+	// The poll path names its events poll-<run>-<attempt>-<rank>; a
+	// webhook may not take one of those ids and so pre-fill the dedupe
+	// set against a poll (slice 4 spec section 4.4).
+	if strings.HasPrefix(delivery, PollPrefix) {
+		return nil, drop("delivery id uses the reserved %s prefix", PollPrefix)
+	}
 	var p payload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return nil, drop("shape: %v", err)
@@ -183,6 +189,113 @@ func Normalize(body []byte, delivery string) (*Event, error) {
 	}
 	f.UpdatedAt, _ = str(wr.UpdatedAt)
 	return Build(f)
+}
+
+// PollPrefix starts the delivery id of every event the reconciler builds.
+const PollPrefix = "poll-"
+
+// ErrRepoMismatch is FromRun's error for a run whose repository is not
+// the one the request named. It wraps ErrDrop.
+var ErrRepoMismatch = fmt.Errorf("%w: repository.full_name is not the requested repo", ErrDrop)
+
+// restRun is a run object from the REST API, or the reconciler's
+// projection of one: name sits at the top level and there is no action.
+type restRun struct {
+	ID           json.RawMessage `json:"id"`
+	Name         json.RawMessage `json:"name"`
+	DisplayTitle json.RawMessage `json:"display_title"`
+	HeadBranch   json.RawMessage `json:"head_branch"`
+	HeadSHA      json.RawMessage `json:"head_sha"`
+	Event        json.RawMessage `json:"event"`
+	Status       json.RawMessage `json:"status"`
+	Conclusion   json.RawMessage `json:"conclusion"`
+	RunAttempt   json.RawMessage `json:"run_attempt"`
+	UpdatedAt    json.RawMessage `json:"updated_at"`
+	PullRequests []struct {
+		Number json.RawMessage `json:"number"`
+	} `json:"pull_requests"`
+	Repository *struct {
+		FullName json.RawMessage `json:"full_name"`
+	} `json:"repository"`
+}
+
+// pollAction maps a REST run status to the webhook action it stands for
+// (slice 4 spec section 4.4). Any other status drops the run.
+var pollAction = map[string]string{
+	"completed":   "completed",
+	"in_progress": "in_progress",
+	"queued":      "requested",
+	"requested":   "requested",
+	"waiting":     "requested",
+	"pending":     "requested",
+}
+
+// FromRun builds an Event from one REST run object found by a poll of
+// repo (slice 4 spec section 4.4). It goes through Build, so it applies
+// Normalize's validation and Sanitize calls. The delivery id is
+// poll-<run_id>-<attempt>-<rank>. prs are added to the run's own
+// pull_requests: the response alone is not trusted to list them. A run
+// whose repository.full_name is not repo fails with ErrRepoMismatch; any
+// other error wraps ErrDrop.
+func FromRun(repo string, raw []byte, prs []int64) (*Event, error) {
+	var r restRun
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, drop("shape: %v", err)
+	}
+	if r.Repository == nil {
+		return nil, drop("missing repository")
+	}
+	full, _ := str(r.Repository.FullName)
+	if !strings.EqualFold(full, repo) {
+		return nil, ErrRepoMismatch
+	}
+	status, _ := str(r.Status)
+	action, ok := pollAction[status]
+	if !ok {
+		return nil, drop("status")
+	}
+	f := Fields{Repo: repo, Action: action, Status: status}
+	if n, ok := posInt(r.ID); ok {
+		f.RunID = n
+	}
+	if n, ok := posInt(r.RunAttempt); ok {
+		f.Attempt = n
+	}
+	f.Delivery = fmt.Sprintf("%s%d-%d-%d", PollPrefix, f.RunID, f.Attempt, Rank(action))
+	f.Conclusion, _ = str(r.Conclusion)
+	f.Trigger, _ = str(r.Event)
+	f.Workflow, _ = str(r.Name)
+	f.SHA, _ = str(r.HeadSHA)
+	if b, ok := str(r.HeadBranch); ok {
+		f.Branch = &b
+	}
+	f.Title, _ = str(r.DisplayTitle)
+	for _, pr := range r.PullRequests {
+		if n, ok := posInt(pr.Number); ok {
+			f.PRs = append(f.PRs, n)
+		}
+	}
+	f.PRs = append(f.PRs, prs...)
+	f.UpdatedAt, _ = str(r.UpdatedAt)
+	return Build(f)
+}
+
+// MergePRs sets e's pull request numbers to first followed by its own,
+// without repeats, keeping at most limit. The wire list stays the first
+// MaxPRs of them.
+func (e *Event) MergePRs(first []int64, limit int) {
+	all := make([]int64, 0, len(first)+len(e.allPRs))
+	seen := map[int64]bool{}
+	for _, list := range [][]int64{first, e.allPRs} {
+		for _, n := range list {
+			if n > 0 && !seen[n] && len(all) < limit {
+				seen[n] = true
+				all = append(all, n)
+			}
+		}
+	}
+	e.allPRs = all
+	e.PRs = append([]int64{}, all[:min(len(all), MaxPRs)]...)
 }
 
 // Fields are a run's values before validation: what Normalize reads from a

@@ -53,7 +53,7 @@ type doctorOpts struct {
 
 // Doctor runs gh-run-tap doctor with args (slice 3 spec section 5.1). It
 // is read-only and exits 0 unless a check failed. It runs D1 to D9, D10
-// with --remote, then D12 (slice 4 spec section 6).
+// with --remote, then D11 and D12 (slice 4 spec section 6).
 func Doctor(ctx context.Context, e *Env, args []string) int {
 	var o doctorOpts
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
@@ -119,7 +119,7 @@ func runDoctor(ctx context.Context, e *Env, o doctorOpts) Report {
 	if o.remote {
 		checks = append(checks, d.hooks(ctx))
 	}
-	checks = append(checks, d.stateFile(status))
+	checks = append(checks, d.reconcile(status), d.stateFile(status))
 	rep := Report{OK: true, Checks: checks}
 	for _, c := range checks {
 		if c.Status == StatusFail {
@@ -410,6 +410,7 @@ func (d *doctor) rendered() ([]byte, bool) {
 	if bin, err := resolveBinary(d.e); err == nil {
 		u.Binary = bin
 	}
+	u.GH = unitGH(d.e, d.st.Service != nil && d.st.Service.NoReconcile)
 	if u.Binary == "" {
 		return nil, false
 	}

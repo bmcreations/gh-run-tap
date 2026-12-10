@@ -48,6 +48,7 @@ func main() {
 
 const usage = `usage:
   gh-run-tap serve [--port 18470] [--allow-host host:port]... [--socket path] [--log-file path]
+                   [--gh path]
   gh-run-tap mcp [--socket path]
   gh-run-tap version
   gh-run-tap stream --repo owner/name (--sha hex | --pr n | --workflow name)
@@ -59,7 +60,7 @@ const usage = `usage:
                 [--ttl-minutes 1440] [--all-states] [--max-messages 20]
                 [--base-dir dir] [--dry-run] [--socket path]
   gh-run-tap setup [--dry-run] [--non-interactive] [--secret-store keychain|file]
-                   [--no-service] [--port 18470] [--socket path]
+                   [--no-service] [--no-reconcile] [--port 18470] [--socket path]
                    [--skill] [--skill-dir dir]...
   gh-run-tap doctor [--json] [--socket path]
   gh-run-tap uninstall [--dry-run] [--non-interactive] [--secret] [--skill]
@@ -148,7 +149,15 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 	fs.Var(&hosts, "allow-host", "extra Host header value to accept, such as the tunnel hostname (repeatable)")
 	sock := fs.String("socket", "", "socket path (default ~/.gh-run-tap/tap.sock)")
 	logFile := fs.String("log-file", "", "write the log to this file, mode 0600, rotated at 5 MiB with one previous file kept (default stderr)")
+	gh := fs.String("gh", "", "absolute path to gh; poll GitHub through it while agents are subscribed (default off)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	// A relative path would resolve against whatever directory launchd
+	// or systemd starts in. A missing gh is not a usage error: the daemon
+	// starts in state no_gh, so removing gh cannot cause a restart loop.
+	if *gh != "" && !filepath.IsAbs(*gh) {
+		fmt.Fprintf(stderr, "gh-run-tap: --gh must be an absolute path, got %q\n", *gh)
 		return 2
 	}
 
@@ -208,7 +217,7 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 	defer signal.Stop(sigs)
 	d, err := daemon.Start(daemon.Config{
 		Secret: s, Port: *port, AllowHosts: hosts, SocketPath: *sock, Logger: log,
-		StatePath: filepath.Join(filepath.Dir(*sock), daemon.StateFile),
+		StatePath: filepath.Join(filepath.Dir(*sock), daemon.StateFile), GH: *gh,
 	})
 	if err != nil {
 		return fail(err)

@@ -80,6 +80,24 @@ func TestRunPassesStdinAndExitCode(t *testing.T) {
 	}
 }
 
+// MaxStdout keeps one byte past the cap, so the caller sees the overflow,
+// and the child still runs to its exit.
+func TestRunCapsStdout(t *testing.T) {
+	in := []byte(strings.Repeat("x", 100_000))
+	res, err := sysexec.Exec{}.Run(context.Background(), sysexec.Cmd{
+		Path:      self(t),
+		Stdin:     in,
+		Env:       []string{childEnv + "=echo"},
+		MaxStdout: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Stdout) != 1001 || res.ExitCode != 7 {
+		t.Fatalf("kept %d bytes, exit %d; want 1001, exit 7", len(res.Stdout), res.ExitCode)
+	}
+}
+
 // The child never inherits the webhook secret variable (slice 3 spec
 // section 8).
 func TestRunDropsSecretFromInheritedEnv(t *testing.T) {

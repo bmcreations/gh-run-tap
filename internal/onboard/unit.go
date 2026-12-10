@@ -29,7 +29,10 @@ type UnitSpec struct {
 	LogFile string
 	// Socket is passed as --socket only when set; empty means the
 	// daemon's default, ~/.gh-run-tap/tap.sock.
-	Socket     string
+	Socket string
+	// GH is passed as --gh when set: the daemon polls GitHub through it
+	// (slice 4 spec section 4.1). setup --no-reconcile leaves it empty.
+	GH         string
 	AllowHosts []string
 }
 
@@ -65,6 +68,11 @@ func (u UnitSpec) Validate() error {
 			return err
 		}
 	}
+	if u.GH != "" {
+		if err := checkPath("gh path", u.GH); err != nil {
+			return err
+		}
+	}
 	if u.Port < 1 || u.Port > 65535 {
 		return fmt.Errorf("port %d is out of range", u.Port)
 	}
@@ -80,11 +88,14 @@ func (u UnitSpec) Validate() error {
 }
 
 // Args is the unit's argv: <bin> serve --port N --log-file path
-// [--socket path] [--allow-host h]...
+// [--socket path] [--gh path] [--allow-host h]...
 func (u UnitSpec) Args() []string {
 	a := []string{u.Binary, "serve", "--port", strconv.Itoa(u.Port), "--log-file", u.LogFile}
 	if u.Socket != "" {
 		a = append(a, "--socket", u.Socket)
+	}
+	if u.GH != "" {
+		a = append(a, "--gh", u.GH)
 	}
 	for _, h := range u.AllowHosts {
 		a = append(a, "--allow-host", h)

@@ -60,6 +60,9 @@ type ServiceState struct {
 	Binary   string `json:"binary_path"`
 	Port     int    `json:"port"`
 	Socket   string `json:"socket,omitempty"`
+	// NoReconcile records setup --no-reconcile, so doctor renders the
+	// unit without --gh as setup did.
+	NoReconcile bool `json:"no_reconcile,omitempty"`
 }
 
 // TunnelState records the Funnel S5 started or adopted. StartedBySetup is

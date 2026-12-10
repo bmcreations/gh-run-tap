@@ -19,7 +19,7 @@ It extends three existing mechanisms and replaces none of them:
 Non-goals:
 
 - Detecting a stuck run. A webhook reports transitions, so a run that never leaves `queued` sends nothing further (section 3.5).
-- Calling the GitHub API from the daemon. The daemon makes no outbound request. `gh-run-tap setup` creates the webhook and `doctor --remote` reads it, both through `gh` (slice 3 spec, section 4.6).
+- Network calls from the daemon. The daemon opens no network connection itself. Started with `--gh`, it runs `gh api` GETs (slice 4 spec, section 4). Without the flag it makes none. `gh-run-tap setup` creates the webhook and `doctor --remote` reads it, both through `gh` (slice 3 spec, section 4.6).
 - Running the tunnel. `setup` prints how to start one and records its URL; the recipes document the rest (section 7).
 - GitHub Enterprise Server, check runs, and any event other than `workflow_run` and `ping`.
 
@@ -116,7 +116,9 @@ A subscription ends on `unsubscribe`, when its connection closes, or at its TTL.
 
 ### 3.5 Runs that never start
 
-GitHub sends nothing between `requested` and `in_progress`. A subscriber to a stuck run sees one `requested` line, or a replay of it with its age, and then silence. Whether a run stuck at `pending` on a bare commit emits even `requested` is **Open**. gh-run-tap does not claim to detect a stuck run. Reconciliation against `gh run list` and a staleness line are Slice 2+ (section 8).
+GitHub sends nothing between `requested` and `in_progress`. A subscriber to a stuck run sees one `requested` line, or a replay of it with its age, and then silence. Whether a run stuck at `pending` on a bare commit emits even `requested` is **Open**. gh-run-tap does not claim to detect a stuck run.
+
+A daemon started with `--gh` polls GitHub through `gh api` while an agent is subscribed (slice 4 spec, section 4). Each 60 s cycle asks for the runs that subscriptions name and for tracked runs that have not completed, with ETags so an unchanged answer comes back as a 304 (five 304s left the rate limit untouched when checked), and feeds a changed state into the hub as a delivery would. This finds a transition whose webhook was lost. It cannot tell a queued run from a stuck one.
 
 ## 4. Security
 
@@ -299,6 +301,27 @@ Every default and threshold in this spec. "Not measured" means the value is a gu
 | Runs persisted | 2048 (the run cache cap) | 3,165 bytes each with every field at its cap, 6.5 MB; about 600 bytes typical | Cap size measured by B26; typical size estimated |
 | PR numbers kept per run | 64 | A run tied to more PRs stops matching the rest after a restart or a poll | Not measured |
 | `state.json.bad` copies kept | 1 | One bad file at most, up to 16 MiB | n/a |
+| Poll interval | 60 s | Equal to the API's `max-age=60`. A missed transition is found within 60 s plus rotation | Header measured 2026-12-09 |
+| Calls per cycle | 20 | At most 1200 requests an hour. Only 200s count against the 5000 limit; a 304 cost nothing when checked | 304 cost measured 2026-12-09 on 5 requests |
+| Cycle deadline | 45 s | Cycles never overlap at a 60 s interval | Not measured |
+| `gh` call timeout | 10 s, plus 2 s kill grace | Fires before gh's 60 s keyring wait | Not measured |
+| Discovery page size | 30 runs | 418 KB raw on this repo; about 12 KB after the projection | Raw size measured 2026-12-09; projected size estimated |
+| Stdout cap per call | 256 KiB | About 20 times the projected page | Estimate |
+| ETag cache | 512 entries | About 100 KB of memory | Estimate |
+| ETag length accepted | 128 characters inside the quotes | The two ETags seen on 2026-12-09 were 64 hex characters | Two values measured |
+| Uncached runs ingested per selector per cycle | 10 | A SHA with 40 workflows surfaces in 4 cycles | Not measured |
+| Window for an uncached `completed` run | 24 h (the freshness window) | A `sha` or `pr` subscriber can be told of a completion up to 24 h old | Not measured |
+| `retry-after` clamp | 60 s to 1 h | A header asking for 5 s still pauses 60 s; one asking for a day pauses 1 h | Not measured |
+| Margin after `x-ratelimit-reset` | 5 s | Polling resumes 5 s into the new window | Not measured |
+| Selector 404 backoff | 15 min | 4 requests an hour against a repo the token cannot see | Not measured |
+| Log cut for gh's first stderr line | 200 bytes | One log line stays under about 400 bytes | Not measured |
+| Remaining-quota floor | 500 | Polling pauses with 10% of the hourly limit left for the person's own `gh` use | Not measured |
+| Poll backoff base and cap | 60 s, doubling to 1 h | 60, 120, 240, 480, 960, 1920, 3600 s | Base follows GitHub's guidance; cap not measured |
+| Auth recheck | 15 min | 4 calls an hour while the token is bad | Not measured |
+| 404s before a run leaves the poll set | 3 | 3 calls spent on a deleted run | Not measured |
+| Timeouts before state `timeout` | 3 | State changes after about 36 s of hung calls | Not measured |
+| Worst-case rotation | 2048 runs plus 1024 selectors at 20 a cycle | A full pass takes about 2.5 h at every cap | Arithmetic |
+| D11 webhook-path warning | 2 recovered since the last delivery | One missed delivery does not warn; two in a row do | Not measured |
 
 None of these is zero or unbounded. These rest on inputs nobody has measured or checked: the port (collisions), body cap and header cap (real request sizes), dedupe set and run state cache (the hook's delivery rate), socket connections (peak sessions), TTL (the repo's run rate) and the repo-name limits.
 
@@ -346,7 +369,7 @@ These four are decided: all four defaults were approved before Slice 1. The opti
 6. Does Claude Code escape channel content and attribute values?
 7. Does `--channels plugin:gh-run-tap@gh-run-tap` with the managed settings file register the channel in a T3-started session?
 8. How do other MCP clients treat a `notifications/claude/channel` message?
-9. Which `status` values appear in live payloads, and how large are they?
+9. Which `status` values appear in live payloads, and how large are they? Answered for the poll path by the mapping in slice 4 spec section 4.4, which handles all six; webhook payloads are still unchecked.
 10. Which T3 entry point can a process outside a session use to send to a thread?
 
 Two research claims are unverified and the design does not depend on either: that a workflow triggered by `workflow_run` must be defined on the default branch, and that `workflow_run` chains stop at three levels.

@@ -161,3 +161,38 @@ func Main(m *testing.M) int {
 	}
 	return code
 }
+
+// RESTRun turns a webhook payload into the REST run object a poll of the
+// same run returns, in the reconciler's projection: the workflow name
+// moves to the run's name and repository keeps only full_name. mutate,
+// when not nil, edits the run object before it is encoded.
+func RESTRun(t testing.TB, body []byte, mutate func(run map[string]any)) []byte {
+	t.Helper()
+	var p map[string]any
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatal(err)
+	}
+	r := Run(p)
+	out := map[string]any{"repository": map[string]any{"full_name": p["repository"].(map[string]any)["full_name"]}}
+	if w, ok := p["workflow"].(map[string]any); ok {
+		out["name"] = w["name"]
+	}
+	for _, k := range []string{"id", "display_title", "head_branch", "head_sha", "event", "status", "conclusion", "run_attempt", "updated_at"} {
+		out[k] = r[k]
+	}
+	prs := []any{}
+	if list, ok := r["pull_requests"].([]any); ok {
+		for _, pr := range list {
+			prs = append(prs, map[string]any{"number": pr.(map[string]any)["number"]})
+		}
+	}
+	out["pull_requests"] = prs
+	if mutate != nil {
+		mutate(out)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

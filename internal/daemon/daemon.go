@@ -15,7 +15,9 @@ import (
 
 	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/receiver"
+	"github.com/bmcreations/gh-run-tap/internal/reconcile"
 	"github.com/bmcreations/gh-run-tap/internal/secret"
+	"github.com/bmcreations/gh-run-tap/internal/sysexec"
 	"github.com/bmcreations/gh-run-tap/internal/tapsock"
 )
 
@@ -35,8 +37,14 @@ type Config struct {
 	// StatePath is the state file (slice 4 spec section 3.1). Empty turns
 	// persistence off.
 	StatePath string
-	Logger    *slog.Logger
-	Now       func() time.Time
+	// GH is gh's absolute path (slice 4 spec section 4.1). Empty turns
+	// reconciliation off.
+	GH string
+	// Environ is the environment gh's allowlist is taken from; nil means
+	// this process's.
+	Environ []string
+	Logger  *slog.Logger
+	Now     func() time.Time
 
 	hooks hooks
 }
@@ -57,6 +65,12 @@ type Daemon struct {
 	// while the newest write failed.
 	saveMu      sync.Mutex
 	saveFailing bool
+
+	// The reconciler, when on: its cancel and a channel closed when its
+	// loop has returned.
+	rec       *reconcile.Reconciler
+	recCancel context.CancelFunc
+	recDone   chan struct{}
 
 	stop      chan struct{}
 	wg        sync.WaitGroup
@@ -157,6 +171,11 @@ func Start(cfg Config) (*Daemon, error) {
 			d.flush(cfg.hooks.tick, cfg.hooks.afterTick)
 		}()
 	}
+	if cfg.GH == "" {
+		h.SetReconcile(hub.ReconcileReport{State: reconcile.StateOff})
+	} else {
+		d.startReconciler(cfg)
+	}
 	log.Info("gh-run-tap serve started", "addr", ln.Addr().String(), "socket", cfg.SocketPath, "allow_hosts", hosts)
 	return d, nil
 }
@@ -191,9 +210,12 @@ func (d *Daemon) shutdown() error {
 	close(d.stop)
 	var errs []error
 
-	// Step 1. PR C cancels the reconciler here, alongside http.Shutdown,
-	// so an in-flight gh call is killed within the same deadline.
-	if err := d.runStep("stop intake", d.http.Shutdown); err != nil {
+	// Step 1. Cancelling the reconciler kills a gh call in flight; Stop
+	// makes sure nothing it returns reaches the hub after this point.
+	if d.rec != nil {
+		d.recCancel()
+	}
+	if err := d.runStep("stop intake", d.stopIntake); err != nil {
 		errs = append(errs, err)
 		d.http.Close()
 	}
@@ -219,6 +241,51 @@ func (d *Daemon) shutdown() error {
 		return errs[0]
 	}
 	return nil
+}
+
+// stopIntake is step 1: http.Shutdown and the reconciler's exit, at once.
+func (d *Daemon) stopIntake(ctx context.Context) error {
+	if d.rec == nil {
+		return d.http.Shutdown(ctx)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		d.rec.Stop()
+		<-d.recDone
+		close(stopped)
+	}()
+	err := d.http.Shutdown(ctx)
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	return err
+}
+
+func (d *Daemon) startReconciler(cfg Config) {
+	env := cfg.Environ
+	if env == nil {
+		env = os.Environ()
+	}
+	runner := cfg.hooks.runner
+	if runner == nil {
+		runner = sysexec.Exec{}
+	}
+	d.rec = reconcile.New(reconcile.Config{
+		Hub: d.Hub, GH: cfg.GH, Runner: runner, Environ: env, Log: d.log, Now: cfg.Now,
+		Tick: cfg.hooks.pollTick, AfterCycle: cfg.hooks.afterPoll,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	d.recCancel, d.recDone = cancel, make(chan struct{})
+	// Not in d.wg: a gh call that ignores the cancel must not hold step 3.
+	// Step 1 waits for it within its own deadline.
+	go func() {
+		defer close(d.recDone)
+		d.rec.Run(ctx)
+	}()
 }
 
 // runStep runs f with a d.step deadline and returns at the deadline even

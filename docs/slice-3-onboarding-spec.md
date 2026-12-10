@@ -115,7 +115,7 @@ The body repeats the exit codes and the entry points that the MCP `instructions`
 
 ```
 gh-run-tap setup [--dry-run] [--non-interactive]
-                 [--secret-store keychain|file] [--no-service]
+                 [--secret-store keychain|file] [--no-service] [--no-reconcile]
                  [--public-url https://host/webhook] [--allow-trial-url]
                  [--start-tunnel tailscale]
                  [--repo owner/name]... [--org name]
@@ -184,7 +184,7 @@ Rules that hold across steps:
 | Restart policy | `RunAtLoad`, `KeepAlive`, `ThrottleInterval` 10, `ExitTimeOut` 30, `Umask` 077 | `Restart=on-failure`, `RestartSec=10`, `UMask=0077`, `WantedBy=default.target` |
 | Probe | `launchctl print gui/<uid>/<label>` | `systemctl --user is-active gh-run-tap.service` |
 
-- **Arguments:** `<bin> serve --port 18470 --log-file ~/.gh-run-tap/serve.log [--allow-host <host>]...`, with absolute paths. The daemon binds `127.0.0.1` and has no flag to bind anything else.
+- **Arguments:** `<bin> serve --port 18470 --log-file ~/.gh-run-tap/serve.log [--gh <path>] [--allow-host <host>]...`, with absolute paths. `--gh` is the `gh` path `setup` resolves for the webhook step (slice 4 spec §4.1); `setup --no-reconcile` leaves it out, and so does a machine with no `gh` on `PATH`. The daemon binds `127.0.0.1` and has no flag to bind anything else.
 - **No secrets.** Neither file has an environment block, an `EnvironmentFile` or a credential directive. The daemon finds the secret itself (4.3). A smee URL never appears in a unit: its allow-host is the loopback default.
 - **Binary path.** The `PATH` entry when it is the same file as the running executable, else the executable's own path. Homebrew's `bin` symlink survives an upgrade; the versioned path under it does not. A binary under the system temp directory is refused.
 - **Readiness.** After start, `setup` polls the socket `status` every 250 ms for at most 10 s.
@@ -276,11 +276,12 @@ Read-only. It prints one line per check with `ok`, `warn` or `fail` and a fix, a
 | D8 | Public URL: the saved host is among the unit's `--allow-host` values | A saved URL whose host is not allowed. Warns when a recorded Funnel no longer serves `/webhook` with Funnel on, when it proxies to another port than the recorded service's, or when `tailscale` cannot be read |
 | D9 | Skill: the plugin copy or an installed copy exists and matches the embedded file | Never. Warns when absent or edited |
 | D10 | Hooks, with `--remote` only: each recorded hook exists, is active, includes `workflow_run` and has the saved URL, and no target has a recorded refusal | A recorded hook is gone or changed, or GitHub refused a target's hook with a 422 the last time `setup` tried to create one. For a changed adopted hook the fix is a `setup` re-run, which drops its record (4.6, step 1); for an inactive one, or a refusal, reactivate or delete the inactive hook first |
+| D11 | Reconciler (slice 4 spec §6): the `reconcile` object in the daemon's `status` | Never. Warns when the state is `off` (fix: run `gh-run-tap setup`), `no_gh`, `auth` (fix: `gh auth status`), `rate_limited`, `backoff` or `timeout` (the fix names the keyring cause), when `recovered_since_delivery` is 2 or more (`webhooks are not arriving: N transitions were found by polling since the last delivery at <time>`), and when the status has no `reconcile` object (fix: restart the daemon) |
 | D12 | State file (slice 4 spec §6): `state.json` beside the socket, and the daemon's `persist` report of its last load and save | Present with a mode other than 0600, another owner, or not a regular file. Warns when the last load moved a file to `state.json.bad`, when the last save failed, when the daemon runs without a state file, and when the daemon's status has no `persist` object (fix: restart the daemon) |
 
 After `setup --no-service` the state file records the skip, so D5 warns `skipped (--no-service)` instead of failing. D6 still fails while no daemon answers, and its fix says to start `gh-run-tap serve` yourself. `setup --no-service` therefore exits 1 until a daemon started by hand answers, then 0.
 
-D2 reads the binary's own command table, so `doctor` builds on `main` before PR #4 merges and reports the three commands as absent without failing. D6 uses the Slice 1 `tapsock` client, not `tapclient`. A default run executes 9 checks, and 10 with `--remote`; slice 4 adds D12, and D11 with its PR C. Each check arrives with the PR that builds what it inspects (section 12): 6 after PR 2, 7 after PR 3, 8 after PR 4 (9 with `--remote`), and all of them after PR 5.
+D2 reads the binary's own command table, so `doctor` builds on `main` before PR #4 merges and reports the three commands as absent without failing. D6 uses the Slice 1 `tapsock` client, not `tapclient`. A default run executes 11 checks, and 12 with `--remote`; slice 4 added D11 and D12. Each check arrives with the PR that builds what it inspects (section 12): 6 after PR 2, 7 after PR 3, 8 after PR 4 (9 with `--remote`), and all of them after PR 5.
 
 ### 5.2 `gh-run-tap uninstall [--dry-run] [--non-interactive] [--hooks] [--tunnel] [--skill] [--secret]`
 

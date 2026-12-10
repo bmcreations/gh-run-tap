@@ -26,9 +26,11 @@ const SecretBytes = 32
 
 type setupOpts struct {
 	dryRun, nonInteractive, noService bool
-	secretStore                       string
-	port                              int
-	socket                            string
+	// noReconcile is --no-reconcile: the unit runs serve without --gh.
+	noReconcile bool
+	secretStore string
+	port        int
+	socket      string
 	// publicURL is --public-url in canonical form.
 	publicURL  string
 	allowTrial bool
@@ -70,6 +72,7 @@ func parseSetup(e *Env, args []string) (setupOpts, int) {
 	fs.BoolVar(&o.nonInteractive, "non-interactive", false, "ask nothing; run only the secret and service steps and the steps a flag names")
 	fs.StringVar(&o.secretStore, "secret-store", "", "keychain or file (default keychain on macOS, file on Linux)")
 	fs.BoolVar(&o.noService, "no-service", false, "skip the background service")
+	fs.BoolVar(&o.noReconcile, "no-reconcile", false, "run the service without --gh, so the daemon does not poll GitHub")
 	fs.IntVar(&o.port, "port", DefaultPort, "loopback port the daemon listens on")
 	fs.StringVar(&o.socket, "socket", "", "daemon socket path (default ~/.gh-run-tap/tap.sock)")
 	var rawURL string
@@ -686,6 +689,7 @@ func (s *setupRun) unitSpec() UnitSpec {
 	if s.o.socket != "" && s.o.socket != s.e.defaultSocket() {
 		u.Socket = s.o.socket
 	}
+	u.GH = unitGH(s.e, s.o.noReconcile)
 	return u
 }
 
@@ -750,7 +754,7 @@ func (s *setupRun) serviceStep(ctx context.Context) int {
 
 	replace := hadOld && !same
 	if s.o.dryRun {
-		return s.servicePlan(want, hadOld, same, loaded)
+		return s.servicePlan(u, want, hadOld, same, loaded)
 	}
 	// confirm asks q at a terminal; elsewhere the step runs. A signal
 	// during the prompt ends the run before anything changes.
@@ -798,7 +802,7 @@ func (s *setupRun) serviceStep(ctx context.Context) int {
 }
 
 func (s *setupRun) recordService(u UnitSpec) {
-	s.st.Service = &ServiceState{Kind: s.mgr.kind, UnitPath: s.mgr.path, Binary: u.Binary, Port: u.Port, Socket: u.Socket}
+	s.st.Service = &ServiceState{Kind: s.mgr.kind, UnitPath: s.mgr.path, Binary: u.Binary, Port: u.Port, Socket: u.Socket, NoReconcile: s.o.noReconcile}
 	s.st.ServiceSkipped = false
 }
 
@@ -974,7 +978,7 @@ func tailLines(path string, n int) ([]string, error) {
 	return lines, nil
 }
 
-func (s *setupRun) servicePlan(want []byte, hadOld, same, loaded bool) int {
+func (s *setupRun) servicePlan(u UnitSpec, want []byte, hadOld, same, loaded bool) int {
 	m := s.mgr
 	if loaded {
 		for _, c := range m.stopCmds() {
@@ -995,6 +999,9 @@ func (s *setupRun) servicePlan(want []byte, hadOld, same, loaded bool) int {
 		s.plan("service: would run %s", describe(c))
 	}
 	s.plan("service: would wait up to %v for %s to answer", ReadyTimeout, s.socket())
+	if u.GH != "" {
+		s.plan("  poll GitHub through gh while agents are subscribed")
+	}
 	s.plan("  write %s mode 0600", s.e.statePath())
 	return ExitOK
 }
