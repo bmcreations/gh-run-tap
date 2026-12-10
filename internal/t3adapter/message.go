@@ -19,6 +19,9 @@ const (
 	FooterGap       = "(the daemon connection dropped; earlier states may be missing)"
 	FooterDuplicate = "(possible duplicate: an earlier send did not confirm)"
 	FooterBudget    = "(message budget spent: gh-run-tap t3 is stopping)"
+	// FooterStuck follows a message that carries a stuck notice (slice 4
+	// spec section 5.4).
+	FooterStuck = "stuck: not a new state. GitHub still reports the state above; the run may still finish."
 )
 
 func footerMore(n int) string {
@@ -48,6 +51,12 @@ type footers struct {
 func format(k tapclient.Key, states []*event.Event, f footers) string {
 	total := len(states) + f.dropped
 	var tail []string
+	for _, e := range states {
+		if e.StuckS > 0 {
+			tail = append(tail, FooterStuck)
+			break
+		}
+	}
 	if f.gap {
 		tail = append(tail, FooterGap)
 	}

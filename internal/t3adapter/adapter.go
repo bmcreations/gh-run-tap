@@ -250,7 +250,7 @@ func Run(ctx context.Context, c Config) int {
 		}
 	}
 
-	a := &adapter{cfg: c, log: log, tokens: c.Burst, forwarded: map[string]mark{}, in: newInbox()}
+	a := &adapter{cfg: c, log: log, tokens: c.Burst, forwarded: map[string]fwd{}, in: newInbox()}
 	sess := tapclient.New(tapclient.Options{
 		SocketPath: c.SocketPath, Handler: a.in, Logger: log,
 		Now: c.SessionNow, BackoffBase: c.SessionBackoff,
@@ -315,6 +315,20 @@ func (m mark) less(o mark) bool {
 
 func markOf(e *event.Event) mark { return mark{e.Attempt, event.Rank(e.Action)} }
 
+// fwd is the last state forwarded for a run, and whether it went out as a
+// stuck notice.
+type fwd struct {
+	mark  mark
+	stuck bool
+}
+
+// newer reports whether e is worth forwarding after s: a newer state, or
+// a stuck notice for the state s holds when s was not one.
+func (s fwd) newer(e *event.Event) bool {
+	m := markOf(e)
+	return s.mark.less(m) || (s.mark == m && e.StuckS > 0 && !s.stuck)
+}
+
 func runKey(e *event.Event) string { return e.Repo + "#" + strconv.FormatInt(e.RunID, 10) }
 
 // inbox is the session Handler. It never blocks: it queues what arrives
@@ -372,10 +386,10 @@ type adapter struct {
 	log *slog.Logger
 	in  *inbox
 
-	forwarded map[string]mark // last state forwarded per run
-	pending   []*event.Event  // newest state per run, oldest run first
-	dropped   int             // runs pushed out of pending since the last send
-	windowAt  time.Time       // when the coalescing window closes
+	forwarded map[string]fwd // last state forwarded per run
+	pending   []*event.Event // newest state per run, oldest run first
+	dropped   int            // runs pushed out of pending since the last send
+	windowAt  time.Time      // when the coalescing window closes
 	gap       bool
 
 	tokens   int
@@ -391,19 +405,22 @@ type adapter struct {
 
 // merge adds e to pending if it passes the filter and is newer than both
 // what was forwarded and what is pending for its run.
+//
+// A stuck notice passes the filter with or without AllStates, once per run,
+// attempt and state (slice 4 spec section 5.4).
 func (a *adapter) merge(e *event.Event, now time.Time) {
-	if !a.cfg.AllStates && e.Action != "completed" {
+	if !a.cfg.AllStates && e.Action != "completed" && e.StuckS == 0 {
 		return
 	}
-	k, m := runKey(e), markOf(e)
-	if f, ok := a.forwarded[k]; ok && !f.less(m) {
+	k := runKey(e)
+	if f, ok := a.forwarded[k]; ok && !f.newer(e) {
 		return
 	}
 	for i, p := range a.pending {
 		if runKey(p) != k {
 			continue
 		}
-		if markOf(p).less(m) {
+		if (fwd{markOf(p), p.StuckS > 0}).newer(e) {
 			a.pending[i] = e
 		}
 		return
@@ -555,7 +572,7 @@ func (a *adapter) send(ctx context.Context, now time.Time) (code int, stop bool)
 	case sentOK:
 		a.log.Info("sent", "exit_code", 0, "runs", len(a.pending), "duration", took.String())
 		for _, e := range a.pending {
-			a.forwarded[runKey(e)] = markOf(e)
+			a.forwarded[runKey(e)] = fwd{markOf(e), e.StuckS > 0}
 		}
 		a.pending, a.dropped, a.gap, a.duplicate = nil, 0, false, false
 		a.sent++

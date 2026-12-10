@@ -72,6 +72,7 @@ type call struct {
 	replay bool
 	n      int
 	sub    string
+	stuck  int64
 }
 
 type recHandler struct{ ch chan call }
@@ -79,7 +80,7 @@ type recHandler struct{ ch chan call }
 func newRec() *recHandler { return &recHandler{ch: make(chan call, 64)} }
 
 func (r *recHandler) Run(e *event.Event, subs []string, replay bool) {
-	r.ch <- call{kind: "run", runID: e.RunID, action: e.Action, subs: subs, replay: replay}
+	r.ch <- call{kind: "run", runID: e.RunID, action: e.Action, subs: subs, replay: replay, stuck: e.StuckS}
 }
 func (r *recHandler) Gap(n int)         { r.ch <- call{kind: "gap", n: n} }
 func (r *recHandler) Expired(id string) { r.ch <- call{kind: "expired", sub: id} }
@@ -378,5 +379,76 @@ func TestKeyValidate(t *testing.T) {
 		if err := k.Validate(); err != nil {
 			t.Errorf("Validate(%+v) = %v", k, err)
 		}
+	}
+}
+
+// stuckRun makes run 1 stuck in h: a poll at the hub's now confirms the
+// state unchanged since 20 minutes earlier, then the reconciler's end of
+// cycle fires the notice.
+func stuckRun(t *testing.T, h *hub.Hub, now time.Time) {
+	t.Helper()
+	raw := testkit.RESTRun(t, testkit.Fixture(t, "completed.payload.json"), func(r map[string]any) {
+		r["id"] = 1
+		r["status"] = "queued"
+		r["conclusion"] = nil
+		r["updated_at"] = now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	})
+	e, err := event.FromRun(testkit.Repo, raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ApplyPolled([]*event.Event{e}, hub.Found{})
+	if res := h.FireStuck(time.Time{}); res.Fired+res.Unwatched != 1 {
+		t.Fatalf("FireStuck = %+v", res)
+	}
+}
+
+// B37: the replay filter lets a stuck notice through once for a mark the
+// session already delivered unstuck, never twice, and a transition still
+// outranks it. The cursor format does not change.
+func TestStuckReplayDeliveredOnce(t *testing.T) {
+	path := socketPath(t)
+	clk := &clock{t: testkit.Now}
+	h := hub.New(clk.now)
+	s1 := listen(t, path, h)
+	h.Ingest(ev(t, "requested.payload.json", "a1", 1, nil))
+	rec := newRec()
+	s := startSession(t, path, rec, clk.now)
+	sub, err := s.Subscribe(context.Background(), tapclient.Key{Repo: testkit.Repo, SHA: testkit.SHA}, tapclient.SubOptions{TTLMinutes: 60})
+	if err != nil || len(sub.Replays) != 1 || sub.Replays[0].StuckS != 0 {
+		t.Fatalf("subscribe = %+v, %v", sub, err)
+	}
+
+	// The notice fires while the session is away; the reconnect replay
+	// carries stuck_s and passes the filter once.
+	s1.Close()
+	if c := rec.next(t); c.kind != "down" {
+		t.Fatalf("want down, got %+v", c)
+	}
+	clk.set(testkit.Now.Add(20 * time.Minute))
+	stuckRun(t, h, clk.now())
+	s2 := listen(t, path, h)
+	if c := rec.next(t); c.kind != "gap" {
+		t.Fatalf("want gap, got %+v", c)
+	}
+	if c := rec.next(t); c.kind != "run" || c.runID != 1 || !c.replay || c.stuck == 0 {
+		t.Fatalf("stuck replay = %+v", c)
+	}
+	rec.none(t)
+
+	// The same stuck replay after another reconnect is filtered.
+	s2.Close()
+	if c := rec.next(t); c.kind != "down" {
+		t.Fatalf("want down, got %+v", c)
+	}
+	listen(t, path, h)
+	if c := rec.next(t); c.kind != "gap" {
+		t.Fatalf("want gap, got %+v", c)
+	}
+	rec.none(t)
+
+	h.Ingest(ev(t, "completed.payload.json", "a2", 1, nil))
+	if c := rec.next(t); c.kind != "run" || c.action != "completed" || c.replay || c.stuck != 0 {
+		t.Fatalf("transition = %+v", c)
 	}
 }

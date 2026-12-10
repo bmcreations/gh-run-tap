@@ -38,6 +38,12 @@ type Event struct {
 	SubIDs     []string  `json:"sub_ids,omitempty"`
 	Line       string    `json:"line"`
 
+	// StuckS and PolledAt are set only on a stuck notice and on a replay
+	// of a stuck entry (slice 4 spec section 5.2): seconds the run has
+	// held this attempt and state, and the poll that confirmed it.
+	StuckS   int64      `json:"stuck_s,omitempty"`
+	PolledAt *time.Time `json:"polled_at,omitempty"`
+
 	// allPRs is the full pull_requests list, used for matching only.
 	allPRs []int64
 }
@@ -431,6 +437,9 @@ func Line(e *Event, now time.Time) string {
 	if e.Attempt > 1 {
 		fmt.Fprintf(&b, " (attempt %d)", e.Attempt)
 	}
+	if e.StuckS > 0 {
+		fmt.Fprintf(&b, " (stuck %s)", Age(time.Duration(e.StuckS)*time.Second))
+	}
 	if e.Replay {
 		fmt.Fprintf(&b, " (replay, %s old)", Age(now.Sub(e.UpdatedAt)))
 	}
@@ -463,5 +472,9 @@ func (e *Event) Clone() *Event {
 	c.PRs = append([]int64(nil), e.PRs...)
 	c.allPRs = append([]int64(nil), e.allPRs...)
 	c.SubIDs = append([]string(nil), e.SubIDs...)
+	if e.PolledAt != nil {
+		t := *e.PolledAt
+		c.PolledAt = &t
+	}
 	return &c
 }

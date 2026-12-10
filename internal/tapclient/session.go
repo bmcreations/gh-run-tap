@@ -124,7 +124,7 @@ type Session struct {
 	nextID        int
 	subs          map[string]*sub   // local id -> sub
 	byDaemon      map[string]string // daemon id -> local id
-	marks         map[string]runMark
+	marks         map[string]seenMark
 	markOrder     []string
 }
 
@@ -167,7 +167,7 @@ func New(opts Options) *Session {
 		kick:     make(chan struct{}, 1),
 		subs:     map[string]*sub{},
 		byDaemon: map[string]string{},
-		marks:    map[string]runMark{},
+		marks:    map[string]seenMark{},
 	}
 }
 
@@ -513,11 +513,11 @@ func (s *Session) deliver(e *event.Event, replay bool) {
 	}
 	toHandler := len(pub) > 0
 	if toHandler {
-		key, mark := runKey(e), markOf(e)
-		if prev, seen := s.marks[key]; replay && seen && !prev.less(mark) {
+		key, mark, stuck := runKey(e), markOf(e), e.StuckS > 0
+		if prev, seen := s.marks[key]; replay && seen && !prev.passes(mark, stuck) {
 			toHandler = false
 		} else {
-			s.markLocked(key, mark)
+			s.markLocked(key, mark, stuck)
 		}
 	}
 	s.mu.Unlock()
@@ -539,9 +539,27 @@ func (s *Session) deliver(e *event.Event, replay bool) {
 	})
 }
 
+// seenMark is the last state the session passed on for a run, and
+// whether it passed that state on as stuck (slice 4 spec section 5.4).
+type seenMark struct {
+	mark  runMark
+	stuck bool
+}
+
+// passes reports whether a replay of mark, stuck or not, is news: a newer
+// state, or the same state stuck when it was not yet passed on as stuck.
+func (p seenMark) passes(mark runMark, stuck bool) bool {
+	if p.mark.less(mark) {
+		return true
+	}
+	return stuck && !p.stuck && p.mark == mark
+}
+
 // markLocked records mark as the last state seen for the run, unless a
-// newer one is already recorded. s.mu must be held.
-func (s *Session) markLocked(key string, mark runMark) {
+// newer one is already recorded. A stuck delivery of the recorded state
+// sets its stuck flag; a newer state starts with its own. s.mu must be
+// held.
+func (s *Session) markLocked(key string, mark runMark, stuck bool) {
 	prev, seen := s.marks[key]
 	if !seen {
 		s.markOrder = append(s.markOrder, key)
@@ -550,8 +568,12 @@ func (s *Session) markLocked(key string, mark runMark) {
 			s.markOrder = s.markOrder[1:]
 		}
 	}
-	if !seen || prev.less(mark) {
-		s.marks[key] = mark
+	switch {
+	case !seen || prev.mark.less(mark):
+		s.marks[key] = seenMark{mark, stuck}
+	case prev.mark == mark && stuck:
+		prev.stuck = true
+		s.marks[key] = prev
 	}
 }
 
@@ -609,7 +631,7 @@ func (s *Session) Subscribe(ctx context.Context, k Key, o SubOptions) (Sub, erro
 			// The session has now seen these states, so a replay after
 			// a reconnect must not pass them on again.
 			for _, e := range r.Replays {
-				s.markLocked(runKey(e), markOf(e))
+				s.markLocked(runKey(e), markOf(e), e.StuckS > 0)
 			}
 		}
 		made = sb

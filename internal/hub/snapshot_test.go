@@ -45,8 +45,8 @@ func manyPRs(n int) []any {
 }
 
 // B19: export, write, restore gives the same dedupe order, runs, allPRs
-// and (at codec level until PR D sets it in the hub) stuck_at. The file is
-// 0600 and no temp file remains.
+// and stuck_at, which the hub sets itself after a confirming poll. The
+// file is 0600 and no temp file remains.
 func TestSnapshotRoundTrip(t *testing.T) {
 	h, c := newHub()
 	h.Ingest(ev(t, testkit.Fixture(t, "completed.payload.json")))
@@ -57,9 +57,26 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	})))
 	h.Ingest(ev(t, attempt(t, "requested.payload.json", 2, "2020-10-05T16:35:00Z")))
 	h.Ingest(ev(t, testkit.InProgress(t))) // superseded, but its id is in the dedupe set
+	c.add(20 * time.Minute)
+	h.ApplyPolled([]*event.Event{polled(t, "queued", 2, time.Date(2020, 10, 5, 16, 35, 0, 0, time.UTC), nil)}, hub.Found{})
+	if res := h.FireStuck(time.Time{}); res.Fired+res.Unwatched != 1 {
+		t.Fatalf("FireStuck = %+v", res)
+	}
 	c.add(time.Minute)
 
 	snap := h.Export()
+	stuck := 0
+	for _, r := range snap.Runs {
+		if r.StuckAt != nil {
+			stuck++
+			if r.Event.RunID != testkit.RunID || !r.StuckAt.Equal(testkit.Now.Add(20*time.Minute)) {
+				t.Errorf("run %d stuck_at = %v", r.Event.RunID, r.StuckAt)
+			}
+		}
+	}
+	if stuck != 1 {
+		t.Fatalf("%d runs carry stuck_at, want 1", stuck)
+	}
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)

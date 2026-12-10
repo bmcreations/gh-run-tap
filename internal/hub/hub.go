@@ -82,10 +82,13 @@ type runState struct {
 	// activityAt, polledAt and stuckAt are set by the poll path and the
 	// stuck notice (slice 4 spec sections 4.4 and 5). savedSeen is the seen
 	// last written to the state file, for the hourly refresh rule.
-	activityAt time.Time
-	polledAt   time.Time
-	stuckAt    time.Time
-	savedSeen  time.Time
+	// stuckUnsent marks a stuckAt set while no subscription matched, so no
+	// notice went out; a poll that sees updated_at move clears it.
+	activityAt  time.Time
+	polledAt    time.Time
+	stuckAt     time.Time
+	savedSeen   time.Time
+	stuckUnsent bool
 }
 
 type dedupeEntry struct {
@@ -161,6 +164,8 @@ type Hub struct {
 	reconcile         *ReconcileReport
 	recovered         uint64
 	recoveredSinceDel uint64
+	// stuck counts stuck notices fired since start (section 5.2).
+	stuck uint64
 }
 
 // New returns an empty hub. now may be nil for time.Now.
@@ -411,6 +416,16 @@ func (h *Hub) Subscribe(sink Sink, r SubRequest) (Subscription, []*event.Event, 
 			c := st.ev.Clone()
 			c.Replay = true
 			c.SubIDs = []string{s.id}
+			if !st.stuckAt.IsZero() && st.stuckNow() {
+				// A stuck entry replays as stuck, measured to now, so a
+				// subscriber that arrives after the notice still learns
+				// of it (slice 4 spec section 5.2). If a later poll
+				// moved updated_at without a transition, it replays as
+				// an ordinary state until the threshold holds again.
+				c.StuckS = st.stuckS(now)
+				polled := st.polledAt
+				c.PolledAt = &polled
+			}
 			c.Line = event.Line(c, now)
 			replays = append(replays, c)
 		}

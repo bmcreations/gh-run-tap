@@ -313,6 +313,7 @@ func (h *Hub) reconcileStatus() *ReconcileStatus {
 		NotModified:            r.NotModified,
 		Recovered:              h.recovered,
 		RecoveredSinceDelivery: h.recoveredSinceDel,
+		Stuck:                  h.stuck,
 	}
 	if r.LastError != "" {
 		e := r.LastError
