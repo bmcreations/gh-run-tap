@@ -72,24 +72,46 @@ func (d *doctor) publicURLHost() Check {
 }
 
 // D10, with --remote only: each recorded hook exists, is active, includes
-// workflow_run and posts to the saved URL. The only gh calls are GETs.
+// workflow_run and posts to the saved URL, and no target's hook was
+// refused the last time setup ran. The only gh calls are GETs.
 func (d *doctor) hooks(ctx context.Context) Check {
 	c := Check{ID: "D10", Name: "hooks"}
+	status, parts, fixes := d.recordedHooks(ctx)
+	// A refusal leaves no hook to read, so it is reported after the
+	// recorded ones without a gh call.
+	for _, r := range d.st.HookRefusals {
+		status = StatusFail
+		t := target{scope: r.Scope, name: r.Target}
+		if (r.Scope != scopeRepo && r.Scope != scopeOrg) || !validTarget(t) {
+			parts = append(parts, fmt.Sprintf("refusal record %q is not a valid target", r.Target))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("GitHub refused the webhook on %s (HTTP 422) the last time setup tried to create one", t))
+		fixes = append(fixes, fmt.Sprintf("list the hooks with gh api --hostname %s %s/hooks, reactivate or delete any inactive one that posts to %s, then run gh-run-tap setup %s",
+			GHHost, t.api(), displayURL(d.st.PublicURL), setupFlag(t)))
+	}
+	c.Status, c.Detail = status, strings.Join(parts, "; ")
+	if c.Status == StatusFail {
+		c.Fix = strings.Join(fixes, "; ")
+	}
+	return c
+}
+
+// recordedHooks checks each recorded hook and returns the worst status,
+// a part per hook, and the fixes for those that fail.
+func (d *doctor) recordedHooks(ctx context.Context) (status string, parts, fixes []string) {
 	if len(d.st.Hooks) == 0 {
-		c.Status, c.Detail = StatusOK, "no hooks recorded"
-		return c
+		return StatusOK, []string{"no hooks recorded"}, nil
 	}
 	path, err := ghPath(d.e)
 	if err != nil {
-		c.Status, c.Detail = StatusWarn, err.Error()
-		return c
+		return StatusWarn, []string{err.Error()}, nil
 	}
 	g := gh{e: d.e, path: path}
-	c.Status = StatusOK
-	var parts, fixes []string
+	status = StatusOK
 	worse := func(s string) {
-		if s == StatusFail || (s == StatusWarn && c.Status == StatusOK) {
-			c.Status = s
+		if s == StatusFail || (s == StatusWarn && status == StatusOK) {
+			status = s
 		}
 	}
 	for _, h := range d.st.Hooks {
@@ -105,9 +127,9 @@ func (d *doctor) hooks(ctx context.Context) Check {
 			parts = append(parts, fmt.Sprintf("record %q/%d is not a valid hook", h.Target, h.ID))
 			continue
 		}
-		problem, status, fix := d.checkHook(ctx, g, t, h)
-		worse(status)
-		if status == StatusOK {
+		problem, s, fix := d.checkHook(ctx, g, t, h)
+		worse(s)
+		if s == StatusOK {
 			parts = append(parts, name+" ok")
 		} else {
 			parts = append(parts, name+": "+problem)
@@ -116,11 +138,7 @@ func (d *doctor) hooks(ctx context.Context) Check {
 			fixes = append(fixes, fix)
 		}
 	}
-	c.Detail = strings.Join(parts, "; ")
-	if c.Status == StatusFail {
-		c.Fix = strings.Join(fixes, "; ")
-	}
-	return c
+	return status, parts, fixes
 }
 
 // setupFlag is the setup flag that names t.

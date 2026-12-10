@@ -146,9 +146,8 @@ func TestManifestsAgree(t *testing.T) {
 	}
 }
 
-// The registry entry and the Cursor plugin carry the release version. The
-// Claude Code plugin carries none, so an update tracks the commit instead
-// of waiting for a version bump.
+// The registry entry and both plugin manifests carry the release version.
+// Claude Code updates an installed plugin only when its version changes.
 func TestVersionsAgree(t *testing.T) {
 	var server struct{ Version string }
 	readJSON(t, "server.json", &server)
@@ -158,8 +157,8 @@ func TestVersionsAgree(t *testing.T) {
 	if cursorPlugin.Version == nil || *cursorPlugin.Version != server.Version {
 		t.Errorf("cursor plugin version %v, server.json %q", cursorPlugin.Version, server.Version)
 	}
-	if claudePlugin.Version != nil {
-		t.Errorf("claude plugin.json has version %q", *claudePlugin.Version)
+	if claudePlugin.Version == nil || *claudePlugin.Version != server.Version {
+		t.Errorf("claude plugin version %v, server.json %q", claudePlugin.Version, server.Version)
 	}
 }
 

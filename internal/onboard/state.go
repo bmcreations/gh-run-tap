@@ -43,12 +43,16 @@ type State struct {
 	Service *ServiceState `json:"service"`
 	// ServiceSkipped records setup --no-service, so doctor's D5 warns
 	// instead of failing on the missing unit.
-	ServiceSkipped bool         `json:"service_skipped,omitempty"`
-	PublicURL      string       `json:"public_url"`
-	AllowHosts     []string     `json:"allow_hosts"`
-	Tunnel         TunnelState  `json:"tunnel"`
-	Hooks          []HookState  `json:"hooks"`
-	Skills         []SkillState `json:"skills"`
+	ServiceSkipped bool        `json:"service_skipped,omitempty"`
+	PublicURL      string      `json:"public_url"`
+	AllowHosts     []string    `json:"allow_hosts"`
+	Tunnel         TunnelState `json:"tunnel"`
+	Hooks          []HookState `json:"hooks"`
+	// HookRefusals records the targets where GitHub refused setup's new
+	// hook with a 422, so D10 can tell that from a setup that never
+	// reached the webhook step; both leave no hook recorded.
+	HookRefusals []HookRefusal `json:"hook_refusals,omitempty"`
+	Skills       []SkillState  `json:"skills"`
 }
 
 // ServiceState records the unit setup wrote. Port and Socket are what the
@@ -81,6 +85,13 @@ type HookState struct {
 	Target  string `json:"target"`
 	ID      int64  `json:"id"`
 	Created bool   `json:"created"`
+}
+
+// HookRefusal is a target where GitHub answered setup's hook create with a
+// 422. setup drops it once it records a hook for that target.
+type HookRefusal struct {
+	Scope  string `json:"scope"`
+	Target string `json:"target"`
 }
 
 // SkillState records one skill file setup wrote and its SHA-256.
