@@ -295,6 +295,8 @@ Every default and threshold in this spec. "Not measured" means the value is a gu
 | Shutdown step deadlines | 5 s each, 3 steps | 15 s total against launchd's 30 s `ExitTimeOut` | Enforced by slice 4 check B24 |
 | State file size cap on load | 16 MiB | A larger file is moved aside. At every cap the file is 6,901,594 bytes (6.6 MiB) | Size at caps measured by B26 |
 | Seen-refresh write grain | 1 h | A run tracked with no other activity costs one snapshot write an hour | Not measured |
+| Dedupe entries persisted | 4096 (the dedupe cap) | 102 bytes each with a 64-character id, 0.4 MB | Size measured by B26 |
+| Runs persisted | 2048 (the run cache cap) | 3,165 bytes each with every field at its cap, 6.5 MB; about 600 bytes typical | Cap size measured by B26; typical size estimated |
 | PR numbers kept per run | 64 | A run tied to more PRs stops matching the rest after a restart or a poll | Not measured |
 | `state.json.bad` copies kept | 1 | One bad file at most, up to 16 MiB | n/a |
 
