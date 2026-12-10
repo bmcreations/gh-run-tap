@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
 )
@@ -227,6 +228,15 @@ type RestoreResult struct {
 	Dropped int
 }
 
+// clip cuts s to n runes, marking a cut with "…", so a value from the file
+// cannot make a log line long.
+func clip(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "…"
+}
+
 // Restore replaces the hub's dedupe set and run cache with the snapshot in
 // b (slice 4 spec section 3.3). The file is untrusted input: each dedupe id
 // must fit the delivery pattern and each run goes through event.Build, the
@@ -246,7 +256,7 @@ func (h *Hub) Restore(b []byte) (RestoreResult, error) {
 	}
 	var v int
 	if err := json.Unmarshal(top.V, &v); err != nil || v != SnapshotVersion {
-		return RestoreResult{}, fmt.Errorf("%w: version %s, this build reads %d", ErrBadSnapshot, top.V, SnapshotVersion)
+		return RestoreResult{}, fmt.Errorf("%w: version %s, this build reads %d", ErrBadSnapshot, clip(string(top.V), 32), SnapshotVersion)
 	}
 
 	h.mu.Lock()

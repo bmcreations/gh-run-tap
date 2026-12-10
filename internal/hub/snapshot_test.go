@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bmcreations/gh-run-tap/internal/event"
 	"github.com/bmcreations/gh-run-tap/internal/hub"
@@ -296,6 +297,19 @@ func TestRestoreWholeFileFailures(t *testing.T) {
 				t.Errorf("a failed restore changed the hub")
 			}
 		})
+	}
+}
+
+// A huge "v" shows in the error cut short, so the one log line about a bad
+// file stays one short line.
+func TestRestoreVersionErrorBounded(t *testing.T) {
+	h, _ := newHub()
+	_, err := h.Restore([]byte(`{"v":"` + strings.Repeat("é", 1<<20) + `"}`))
+	if !errors.Is(err, hub.ErrBadSnapshot) {
+		t.Fatalf("err = %v, want ErrBadSnapshot", err)
+	}
+	if msg := err.Error(); len(msg) > 200 || !utf8.ValidString(msg) {
+		t.Errorf("error is %d bytes (valid UTF-8: %t), want a short line", len(msg), utf8.ValidString(msg))
 	}
 }
 
