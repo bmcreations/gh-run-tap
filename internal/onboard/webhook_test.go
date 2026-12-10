@@ -554,7 +554,8 @@ func TestHookRerunAdoptedRepointed(t *testing.T) {
 // An adopted hook that was deactivated: D10 names the reactivate command;
 // a dry run only plans the drop; a re-run drops the record, gets GitHub's
 // 422 on the create and names hook 5 with both commands, after which D10
-// passes. Reactivating hook 5 lets the next run adopt it again.
+// fails on the refusal. Reactivating hook 5 lets the next run adopt it
+// again, which clears the refusal.
 func TestHookRerunAdoptedInactive(t *testing.T) {
 	h, fh := adoptHook(t)
 	fh.Active = false
@@ -600,7 +601,7 @@ func TestHookRerunAdoptedInactive(t *testing.T) {
 	if hs := h.state().Hooks; len(hs) != 0 {
 		t.Errorf("hooks = %+v", hs)
 	}
-	if c := remoteD10(t, h); c.Status != StatusOK {
+	if c := remoteD10(t, h); c.Status != StatusFail {
 		t.Errorf("D10 after the re-run = %s %q", c.Status, c.Detail)
 	}
 
@@ -613,6 +614,130 @@ func TestHookRerunAdoptedInactive(t *testing.T) {
 	if want := []HookState{{Scope: scopeRepo, Target: "o/r", ID: 5}}; !reflect.DeepEqual(h.state().Hooks, want) {
 		t.Errorf("hooks = %+v, want %+v", h.state().Hooks, want)
 	}
+	if rs := h.state().HookRefusals; len(rs) != 0 {
+		t.Errorf("refusals = %+v", rs)
+	}
+	if c := remoteD10(t, h); c.Status != StatusOK {
+		t.Errorf("D10 after reactivating = %s %q", c.Status, c.Detail)
+	}
+}
+
+// A 422 on the create leaves no hook recorded, the same as a setup that
+// never reached the webhook step. setup records the refusal, so D10 fails
+// on it instead of passing on the empty list.
+func TestD10AfterRefusal(t *testing.T) {
+	h := withURL(t)
+	if c := remoteD10(t, h); c.Status != StatusOK || c.Detail != "no hooks recorded" {
+		t.Errorf("D10 before any webhook step = %s %q", c.Status, c.Detail)
+	}
+	h.sys.gh.add("repos/o/r", fakeHook{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("exit %d\n%s", code, h.output())
+	}
+	if want := []HookRefusal{{Scope: scopeRepo, Target: "o/r"}}; !reflect.DeepEqual(h.state().HookRefusals, want) {
+		t.Errorf("refusals = %+v, want %+v", h.state().HookRefusals, want)
+	}
+	c := remoteD10(t, h)
+	if c.Status != StatusFail {
+		t.Errorf("D10 = %s", c.Status)
+	}
+	if want := "no hooks recorded; GitHub refused the webhook on repos/o/r (HTTP 422) the last time setup tried to create one"; c.Detail != want {
+		t.Errorf("detail = %q, want %q", c.Detail, want)
+	}
+	if want := "list the hooks with gh api --hostname github.com repos/o/r/hooks, reactivate or delete any inactive one that posts to https://hooks.example.com/webhook, then run gh-run-tap setup --repo o/r"; c.Fix != want {
+		t.Errorf("fix = %q, want %q", c.Fix, want)
+	}
+}
+
+// D10's Fix prints the saved URL only when it is valid: a hand-edited
+// one with control characters, or an empty one, is not printed.
+func TestD10RefusalInvalidURL(t *testing.T) {
+	for _, u := range []string{"https://hooks.example.com/web\x1b[2Jhook\n", ""} {
+		h := withURL(t)
+		st := h.state()
+		st.PublicURL = u
+		st.HookRefusals = []HookRefusal{{Scope: scopeRepo, Target: "o/r"}}
+		if err := writeState(h.statePath(), st); err != nil {
+			t.Fatal(err)
+		}
+		c := remoteD10(t, h)
+		if want := "list the hooks with gh api --hostname github.com repos/o/r/hooks, reactivate or delete any inactive one that posts to the saved public URL, then run gh-run-tap setup --repo o/r"; c.Fix != want {
+			t.Errorf("URL %q: fix = %q, want %q", u, c.Fix, want)
+		}
+	}
+}
+
+// A refusal on one target fails D10 even when another target's hook is
+// recorded and healthy.
+func TestD10RefusalBesideRecordedHook(t *testing.T) {
+	h, _ := adoptHook(t)
+	h.sys.gh.status["POST repos/o/b/hooks"] = 422
+	if code := h.setup("--non-interactive", "--repo", "o/b"); code != ExitFailed {
+		t.Fatalf("exit %d\n%s", code, h.output())
+	}
+	c := remoteD10(t, h)
+	if c.Status != StatusFail {
+		t.Errorf("D10 = %s %q", c.Status, c.Detail)
+	}
+	if want := "repos/o/r hook 5 ok; GitHub refused the webhook on repos/o/b (HTTP 422) the last time setup tried to create one"; c.Detail != want {
+		t.Errorf("detail = %q, want %q", c.Detail, want)
+	}
+	if !strings.Contains(c.Fix, "then run gh-run-tap setup --repo o/b") {
+		t.Errorf("fix = %q", c.Fix)
+	}
+
+	// uninstall drops the refusal with the adopted hook's record.
+	if code := h.uninstall("--non-interactive"); code != ExitOK {
+		t.Fatalf("uninstall: exit %d\n%s", code, h.output())
+	}
+	if rs := h.state().HookRefusals; len(rs) != 0 {
+		t.Errorf("refusals after uninstall = %+v", rs)
+	}
+}
+
+// A hook setup created, then deactivated on GitHub: a re-run keeps its
+// record, gets GitHub's 422 and records the refusal. Once the hook is
+// reactivated, the next run verifies the hook it already records and
+// clears the refusal, so D10 passes.
+func TestHookRerunCreatedReactivated(t *testing.T) {
+	h := withURL(t)
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup: exit %d\n%s", code, h.output())
+	}
+	hs := h.state().Hooks
+	if len(hs) != 1 || !hs[0].Created {
+		t.Fatalf("hooks = %+v", hs)
+	}
+	created := hs
+	fh := h.sys.gh.hooks["repos/o/r"][0]
+	fh.Active = false
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.sys.reset()
+
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitFailed {
+		t.Fatalf("setup with the hook inactive: exit %d\n%s", code, h.output())
+	}
+	if want := []HookRefusal{{Scope: scopeRepo, Target: "o/r"}}; !reflect.DeepEqual(h.state().HookRefusals, want) {
+		t.Errorf("refusals = %+v, want %+v", h.state().HookRefusals, want)
+	}
+	if c := remoteD10(t, h); c.Status != StatusFail {
+		t.Errorf("D10 with the hook inactive = %s %q", c.Status, c.Detail)
+	}
+
+	fh.Active = true
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.sys.reset()
+	if code := h.setup("--non-interactive", "--repo", "o/r"); code != ExitOK {
+		t.Fatalf("setup after reactivating: exit %d\n%s", code, h.output())
+	}
+	if !reflect.DeepEqual(h.state().Hooks, created) {
+		t.Errorf("hooks = %+v, want %+v", h.state().Hooks, created)
+	}
+	if rs := h.state().HookRefusals; len(rs) != 0 {
+		t.Errorf("refusals = %+v", rs)
+	}
 	if c := remoteD10(t, h); c.Status != StatusOK {
 		t.Errorf("D10 after reactivating = %s %q", c.Status, c.Detail)
 	}
@@ -620,7 +745,7 @@ func TestHookRerunAdoptedInactive(t *testing.T) {
 
 // GitHub refuses a hook on a URL an inactive hook holds. setup prints
 // GitHub's message, then the inactive hook's id with the commands that
-// reactivate or delete it, and records nothing.
+// reactivate or delete it. It records the refusal and no hook.
 func TestHookCreateRefusedByInactive(t *testing.T) {
 	h := withURL(t)
 	h.sys.gh.add("repos/o/r", fakeHook{ID: 9, Active: false, Events: []string{"workflow_run"}, URL: hookURL, Secret: generated})

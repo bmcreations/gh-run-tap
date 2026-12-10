@@ -494,6 +494,9 @@ func (u *uninstallRun) stateFile(exists bool) {
 		}
 	}
 	u.st.Hooks = hooks
+	// A refusal is about a hook setup never got to create, so there is
+	// nothing left for D10 to report once setup is undone.
+	u.st.HookRefusals = nil
 	// So is an adopted Funnel. One setup started and uninstall left stays
 	// recorded, so a later uninstall --tunnel can remove it.
 	if !u.st.Tunnel.StartedBySetup {

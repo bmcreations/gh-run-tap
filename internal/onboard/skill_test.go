@@ -329,8 +329,9 @@ func TestDoctorSkill(t *testing.T) {
 			t.Errorf("fix = %q", c.Fix)
 		}
 	})
-	// The plugin tracks commits and the binary embeds the skill at release,
-	// so a plugin copy that differs is fine while an installed copy matches.
+	// The plugin updates only when its version changes, so its copy can
+	// come from another release; that is fine while an installed copy
+	// matches.
 	t.Run("only the plugin copy differs", func(t *testing.T) {
 		h := configured(t, "linux")
 		if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
@@ -340,7 +341,8 @@ func TestDoctorSkill(t *testing.T) {
 		r := h.report()
 		wantStatus(t, r, "D9", StatusOK, "matches this build: ~/.agents/skills/gh-run-tap/SKILL.md")
 		c := check(t, r, "D9")
-		if !strings.Contains(c.Detail, "differs from this build: ~/claude-config/plugins/cache") {
+		if !strings.Contains(c.Detail, "differs from this build: ~/claude-config/plugins/cache") ||
+			!strings.Contains(c.Detail, "the plugin's copy is from another release than this binary; Claude Code updates the plugin only when its version changes") {
 			t.Errorf("detail = %q", c.Detail)
 		}
 		if c.Fix != "" {

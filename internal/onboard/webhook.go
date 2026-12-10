@@ -266,9 +266,18 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 	if adopt == 0 {
 		if id, err = g.createHook(ctx, t, url, secret); err != nil {
 			var refused refusedError
-			if hint := refusedHint(t, url, hs); errors.As(err, &refused) && hint != "" {
-				s.hookFail("webhooks: %s failed: %v; %s", t, err, hint)
-				return ExitOK
+			if errors.As(err, &refused) {
+				// Recorded so D10 fails on it: a refusal leaves no hook
+				// recorded, the same as a run that never got this far.
+				if s.recordRefusal(t) {
+					if serr := s.saveState(); serr != nil {
+						s.e.logf("gh-run-tap setup: %v", serr)
+					}
+				}
+				if hint := refusedHint(t, url, hs); hint != "" {
+					s.hookFail("webhooks: %s failed: %v; %s", t, err, hint)
+					return ExitOK
+				}
 			}
 			s.hookFail("webhooks: %s failed: %v", t, err)
 			return ExitOK
@@ -300,8 +309,16 @@ func (s *setupRun) hookTarget(ctx context.Context, g gh, t target, url, secret s
 		verb = "created"
 	}
 	if ok {
+		// A verified hook clears a refusal from an earlier run, including
+		// when the hook is one this setup already records: a hook it
+		// created keeps its record while inactive, so reactivating it adds
+		// no record here.
+		changed := s.dropRefusal(t)
 		if !created && !s.hasHook(t, id) {
 			s.recordHook(t, id, false)
+			changed = true
+		}
+		if changed {
 			if err := s.saveState(); err != nil {
 				s.e.logf("gh-run-tap setup: %v", err)
 			}
@@ -524,8 +541,10 @@ func (s *setupRun) hasHook(t target, id int64) bool {
 }
 
 // recordHook adds or updates the record of hook id. A hook an earlier run
-// created keeps created true when a later run adopts it.
+// created keeps created true when a later run adopts it. It drops a
+// refusal recorded for t.
 func (s *setupRun) recordHook(t target, id int64, created bool) {
+	s.dropRefusal(t)
 	for i, h := range s.st.Hooks {
 		if sameHook(h, t, id) {
 			s.st.Hooks[i].Created = h.Created || created
@@ -533,6 +552,36 @@ func (s *setupRun) recordHook(t target, id int64, created bool) {
 		}
 	}
 	s.st.Hooks = append(s.st.Hooks, HookState{Scope: t.scope, Target: t.name, ID: id, Created: created})
+}
+
+func sameTarget(r HookRefusal, t target) bool {
+	return r.Scope == t.scope && strings.EqualFold(r.Target, t.name)
+}
+
+// recordRefusal records GitHub's 422 for t and reports whether the state
+// changed.
+func (s *setupRun) recordRefusal(t target) bool {
+	for _, r := range s.st.HookRefusals {
+		if sameTarget(r, t) {
+			return false
+		}
+	}
+	s.st.HookRefusals = append(s.st.HookRefusals, HookRefusal{Scope: t.scope, Target: t.name})
+	return true
+}
+
+// dropRefusal drops the refusal recorded for t and reports whether there
+// was one.
+func (s *setupRun) dropRefusal(t target) bool {
+	out := s.st.HookRefusals[:0]
+	for _, r := range s.st.HookRefusals {
+		if !sameTarget(r, t) {
+			out = append(out, r)
+		}
+	}
+	dropped := len(out) < len(s.st.HookRefusals)
+	s.st.HookRefusals = out
+	return dropped
 }
 
 func (s *setupRun) dropHook(t target, id int64) {

@@ -32,7 +32,7 @@ HOMEBREW_TAP_TOKEN=dummy goreleaser release --snapshot --clean --skip=publish
 
 Do not push a tag until PR 3 of the slice 3 spec has merged. The formula's caveat tells people to run `gh-run-tap setup`, and that command arrives in PR 3.
 
-Before tagging, set the new version in `server.json` and in `plugins/gh-run-tap/.cursor-plugin/plugin.json`. A root test fails when the two differ. The Claude Code `plugin.json` has no version on purpose: without one, Claude Code updates the plugin on each commit instead of waiting for a bump.
+Before tagging, set the new version in all three files: `server.json`, `plugins/gh-run-tap/.cursor-plugin/plugin.json` and `plugins/gh-run-tap/.claude-plugin/plugin.json`. A root test fails when they differ. Claude Code updates an installed plugin only when the version in its `plugin.json` changes.
 
 From an up-to-date `main` whose CI passed:
 
@@ -74,7 +74,7 @@ Each listing below is a manual step in a web portal or CLI, and none has been do
 
 Not done.
 
-1. Run `claude plugin validate --strict .` and `claude plugin validate --strict ./plugins/gh-run-tap` and fix anything they report. With Claude Code 2.1.340 both fail on one warning, the missing `version` in `plugin.json`, and the plugin check also warns that there is no icon. Adding a version means bumping it on every release, since Claude Code then updates the plugin only when the version changes; decide that before submitting.
+1. Run `claude plugin validate --strict .` and `claude plugin validate --strict ./plugins/gh-run-tap` and fix anything they report. With Claude Code 2.1.340 both pass; the plugin check warns that there is no icon, a plugin directory check that does not change the result.
 2. Submit the repository at claude.ai/directory/manage. Submission needs a paid Claude plan.
 
 People can install from the repository's own marketplace without this listing: `/plugin marketplace add bmcreations/gh-run-tap`.
