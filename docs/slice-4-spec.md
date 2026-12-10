@@ -234,12 +234,12 @@ No new line type and no new request field. The hello stays `{"type":"hello","v":
 | `stuck_s` | integer ≥ 1, omitted otherwise | Seconds from `activity_at` to the confirming poll, or to now on a replay |
 | `polled_at` | RFC 3339, omitted otherwise | Time of the latest confirming poll |
 
-When the condition in 5.1 first holds for a run's attempt and state, the hub sets `stuck_at` on the cached entry and delivers one event to the matching subscriptions: a clone of the cached state with both fields set, `replay` false, delivery `poll-<run_id>-<attempt>-<rank>-s`. It does not pass through `Ingest`, so it touches neither the dedupe set nor the rank check. The per-connection queue carries it like any event.
+When the condition in 5.1 first holds for a run's attempt and state, the hub sets `stuck_at` on the cached entry and delivers one event to the matching subscriptions: a clone of the cached state with both fields set, `replay` false, delivery `poll-<run_id>-<attempt>-<rank>-s`. It does not pass through `Ingest`, so it touches neither the dedupe set nor the rank check. The per-connection queue carries it like any event. When no subscription matches, the hub sets `stuck_at` and sends nothing; a later poll that finds `updated_at` moved clears that `stuck_at`, so the next stall sends a notice.
 
 Stuck is a property of the cached state, not only a message:
 
-- A replay of that entry at subscribe time carries `stuck_s` and `polled_at`, so a `wait` that starts after the notice still learns of it.
-- `stuck_at` is in the snapshot, so a restart does not fire the notice again.
+- A replay of that entry at subscribe time carries `stuck_s` and `polled_at` while the latest poll still finds the run unchanged for the threshold, so a `wait` that starts after the notice still learns of it.
+- `stuck_at` is in the snapshot, with `stuck_unsent` when no notice went out, so a restart does not fire the notice again. Restore drops `stuck_at` for a state with no threshold or no `polled_at`.
 - The next transition replaces the entry and clears it.
 
 `line` gains a part: `<workflow> <state>[ (attempt N)][ (stuck <age>)][ (replay, <age> old)] <url>`, for example `ci requested (stuck 32m) https://github.com/o/r/actions/runs/1`. `<age>` uses the existing `event.Age` format.
@@ -269,7 +269,7 @@ A new client against an old daemon sees no stuck fields and behaves as in slice 
 ### 5.5 Rate limit
 
 - One notice per run, attempt and state. It does not repeat (choice 11.9).
-- At most 5 notices per poll cycle across all runs. The rest wait for the next cycle, so an Actions outage that leaves 50 runs queued takes 10 cycles to report, not one burst.
+- At most 5 notices per poll cycle across all runs. A run no subscription matches takes no slot. The rest wait for the next cycle, so an Actions outage that leaves 50 runs queued takes 10 cycles to report, not one burst.
 - `t3`'s token bucket and `--max-messages` apply on top.
 
 ## 6. Status, doctor, setup
@@ -283,7 +283,7 @@ The `status` reply gains two optional objects. Older clients ignore them.
               "calls":412,"not_modified":380,"recovered":2,"recovered_since_delivery":0,"stuck":1}
 ```
 
-`last_save_failed` is present, and `true`, only while the newest save has failed; `save_errors` counts failed saves since start. `last_error` is one of a fixed set (`http <code>`, `timeout`, `exit <n>`, `bad output`), never text from `gh`. `recovered_since_delivery` resets when a webhook delivery verifies.
+`last_save_failed` is present, and `true`, only while the newest save has failed; `save_errors` counts failed saves since start. `last_error` is one of a fixed set (`http <code>`, `timeout`, `exit <n>`, `bad output`), never text from `gh`. `recovered_since_delivery` resets when a webhook delivery verifies. `stuck` counts notices delivered since start, not runs marked with no subscriber.
 
 | Check | OK | WARN | FAIL |
 |---|---|---|---|

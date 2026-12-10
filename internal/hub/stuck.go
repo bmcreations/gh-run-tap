@@ -108,6 +108,7 @@ func (h *Hub) FireStuck(since time.Time) StuckResult {
 			continue
 		}
 		st.stuckAt = now.UTC()
+		st.stuckUnsent = !watched
 		h.gen++
 		if !watched {
 			res.Unwatched++

@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bmcreations/gh-run-tap/internal/event"
 	"github.com/bmcreations/gh-run-tap/internal/hub"
 	"github.com/bmcreations/gh-run-tap/internal/tapclient"
+	"github.com/bmcreations/gh-run-tap/internal/tapsock"
 	"github.com/bmcreations/gh-run-tap/internal/testkit"
 )
 
@@ -348,5 +350,51 @@ func TestWaitSettledStuckNotice(t *testing.T) {
 	}
 	if run1.StuckS != 1200 || !run1.Replay || !strings.Contains(run1.Line, " (stuck ") || !strings.Contains(run1.Line, " (replay, ") {
 		t.Errorf("run 1 = %+v, want stuck and still a replay", *run1)
+	}
+}
+
+// A plain replay of a state the wait holds as stuck clears stuck_s: after
+// the notice, a poll moves updated_at, and the reconnect replay no longer
+// carries it.
+func TestWaitStuckClearedByReplay(t *testing.T) {
+	path := socketPath(t)
+	clk := &clock{t: testkit.Now}
+	h := hub.New(clk.now)
+	s1 := listen(t, path, h)
+	h.Ingest(ev(t, "requested.payload.json", "a1", 1, nil))
+	s := startSession(t, path, nil, clk.now)
+	first := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilChange})
+	eventually(t, "first wait removed", func() bool { return h.Status().Subscriptions == 0 })
+
+	clk.set(testkit.Now.Add(20 * time.Minute))
+	later(t, h, 0, func() {
+		stuckRun(t, h, clk.now())
+		raw := testkit.RESTRun(t, testkit.Fixture(t, "completed.payload.json"), func(r map[string]any) {
+			r["id"] = 1
+			r["status"] = "queued"
+			r["conclusion"] = nil
+			r["updated_at"] = clk.now().Add(-time.Minute).UTC().Format(time.RFC3339)
+		})
+		e, err := event.FromRun(testkit.Repo, raw, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		h.ApplyPolled([]*event.Event{e}, hub.Found{})
+		s1.Close()
+		s2, err := tapsock.Listen(path, h, testkit.Logger())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		go s2.Serve()
+		t.Cleanup(func() { s2.Close() })
+	})
+	res := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilChange, After: first.Cursor, Timeout: 2 * time.Second})
+	if res.Outcome != tapclient.OutcomeTimeout || !res.Gap || res.Pending != 1 || res.Stuck != 0 {
+		t.Fatalf("wait = %+v, want a timeout after a reconnect with nothing stuck", res)
+	}
+	if r := res.Runs[0]; r.StuckS != 0 || r.PolledAt != nil || strings.Contains(r.Line, "(stuck ") {
+		t.Errorf("run = %+v, want the stuck fields cleared", r)
 	}
 }

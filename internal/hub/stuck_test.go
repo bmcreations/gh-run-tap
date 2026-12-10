@@ -425,3 +425,51 @@ func TestStuckRestoreRevalidates(t *testing.T) {
 		}
 	})
 }
+
+// A latch set while no subscription matched sent nothing. When a later
+// poll sees updated_at move, the latch is dropped, so a subscriber that
+// arrives afterwards gets a notice for the next stall. The flag survives
+// a restart. A latch that did notify holds (TestStuckReplayBelowThreshold).
+func TestStuckUnsentLatchClears(t *testing.T) {
+	h, c := newHub()
+	tmp := &sink{}
+	subscribe(t, h, tmp, hub.SubRequest{SHA: testkit.SHA})
+	h.Ingest(ev(t, testkit.Fixture(t, "requested.payload.json")))
+	h.Drop(tmp)
+	u := testkit.Now.Add(-time.Minute)
+	c.add(20 * time.Minute)
+	pollAt(t, h, "queued", u, nil)
+	if res := h.FireStuck(c.now()); res.Unwatched != 1 || res.Fired != 0 {
+		t.Fatalf("latch %+v, want one unwatched", res)
+	}
+	b := marshal(t, h.Export())
+	if !strings.Contains(string(b), `"stuck_unsent":true`) {
+		t.Fatalf("snapshot lacks stuck_unsent: %s", b)
+	}
+	h2 := hub.New(c.now)
+	restore(t, h2, b)
+
+	c.add(time.Minute)
+	moved := c.now().Add(-time.Minute)
+	pollAt(t, h2, "queued", moved, nil)
+	if res := h2.FireStuck(c.now()); res.Fired != 0 || res.Unwatched != 0 {
+		t.Fatalf("fired under the threshold %+v", res)
+	}
+	d := &sink{}
+	_, replays := subscribe(t, h2, d, hub.SubRequest{SHA: testkit.SHA})
+	if len(replays) != 1 || replays[0].StuckS != 0 {
+		t.Fatalf("replay %+v, want a plain state", replays)
+	}
+
+	c.add(50 * time.Minute)
+	pollAt(t, h2, "queued", moved, nil)
+	if res := h2.FireStuck(c.now()); res.Fired != 1 {
+		t.Fatalf("next stall %+v, want one notice", res)
+	}
+	if got := d.events(); len(got) != 1 || got[0].StuckS != int64(51*60) {
+		t.Fatalf("subscriber got %+v", got)
+	}
+	if strings.Contains(string(marshal(t, h2.Export())), "stuck_unsent") {
+		t.Error("a delivered latch is still marked unsent")
+	}
+}

@@ -47,8 +47,11 @@ type RunRecord struct {
 	ActivityAt *time.Time `json:"activity_at,omitempty"`
 	StuckAt    *time.Time `json:"stuck_at,omitempty"`
 	PolledAt   *time.Time `json:"polled_at,omitempty"`
-	AllPRs     []int64    `json:"all_prs"`
-	Event      RunEvent   `json:"event"`
+	// StuckUnsent is true when stuck_at was set with no subscriber, so
+	// no notice went out. Absent means the notice was sent.
+	StuckUnsent bool     `json:"stuck_unsent,omitempty"`
+	AllPRs      []int64  `json:"all_prs"`
+	Event       RunEvent `json:"event"`
 }
 
 // RunEvent is the normalized part of an event. line, url, prs, replay and
@@ -133,11 +136,12 @@ func (h *Hub) Export() Snapshot {
 		all := e.AllPRs()
 		all = append([]int64{}, all[:min(len(all), MaxAllPRs)]...)
 		snap.Runs[i] = RunRecord{
-			Seen:       st.seen.UTC(),
-			ActivityAt: timePtr(st.activityAt),
-			StuckAt:    timePtr(st.stuckAt),
-			PolledAt:   timePtr(st.polledAt),
-			AllPRs:     all,
+			Seen:        st.seen.UTC(),
+			ActivityAt:  timePtr(st.activityAt),
+			StuckAt:     timePtr(st.stuckAt),
+			PolledAt:    timePtr(st.polledAt),
+			StuckUnsent: st.stuckUnsent && !st.stuckAt.IsZero(),
+			AllPRs:      all,
 			Event: RunEvent{
 				Repo: e.Repo, RunID: e.RunID, Attempt: e.Attempt, Action: e.Action,
 				Conclusion: e.Conclusion, Status: e.Status, Trigger: e.Trigger,
@@ -212,6 +216,13 @@ func (h *Hub) refresh(st *runState, now, polledAt, activityAt time.Time) {
 		st.polledAt = polledAt.UTC()
 	}
 	if !activityAt.IsZero() {
+		if st.stuckUnsent && !activityAt.Equal(st.activity()) {
+			// The latch reached no one and the run has moved since: drop
+			// it, so the next stall notifies whoever is watching then.
+			st.stuckAt = time.Time{}
+			st.stuckUnsent = false
+			h.gen++
+		}
 		st.activityAt = activityAt.UTC()
 	}
 	if now.Sub(st.savedSeen) > SeenRefreshGrain {
@@ -385,5 +396,6 @@ func restoreRun(raw json.RawMessage, clamp func(time.Time) time.Time) (*runState
 		// stuck, or no confirming poll.
 		st.stuckAt = time.Time{}
 	}
+	st.stuckUnsent = r.StuckUnsent && !st.stuckAt.IsZero()
 	return st, true
 }
