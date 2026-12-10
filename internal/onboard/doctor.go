@@ -51,8 +51,8 @@ type doctorOpts struct {
 }
 
 // Doctor runs gh-run-tap doctor with args (slice 3 spec section 5.1). It
-// is read-only and exits 0 unless a check failed. This build runs D1 to
-// D8, and D10 with --remote; D9 arrives with the skill.
+// is read-only and exits 0 unless a check failed. It runs D1 to D9, and
+// D10 with --remote.
 func Doctor(ctx context.Context, e *Env, args []string) int {
 	var o doctorOpts
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
@@ -113,6 +113,7 @@ func runDoctor(ctx context.Context, e *Env, o doctorOpts) Report {
 		d6,
 		d.receiver(status),
 		d.publicURL(),
+		d.skill(),
 	}
 	if o.remote {
 		checks = append(checks, d.hooks(ctx))

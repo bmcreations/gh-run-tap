@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gh-run-tap": {
+      "command": "gh-run-tap",
+      "args": ["mcp"]
+    }
+  }
+}

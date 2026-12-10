@@ -222,12 +222,16 @@ func TestSetupIdempotent(t *testing.T) {
 	for _, goos := range bothOS {
 		t.Run(goos, func(t *testing.T) {
 			h := newHarness(t, goos)
-			if code := h.setup("--non-interactive"); code != ExitOK {
+			args := []string{"--non-interactive", "--skill", "--skill-dir", filepath.Join(h.home, "agent", "skills")}
+			if code := h.setup(args...); code != ExitOK {
 				t.Fatalf("first run: exit %d\n%s", code, h.stderr)
+			}
+			if !exists(filepath.Join(h.home, "agent", "skills", "gh-run-tap", "SKILL.md")) {
+				t.Fatal("first run did not write the skill")
 			}
 			snap := h.snapshot()
 			h.sys.reset()
-			if code := h.setup("--non-interactive"); code != ExitOK {
+			if code := h.setup(args...); code != ExitOK {
 				t.Fatalf("second run: exit %d\n%s", code, h.stderr)
 			}
 			if got := h.mutatingCalls(); len(got) > 0 {
@@ -266,7 +270,7 @@ func TestSetupDryRun(t *testing.T) {
 				}
 				snap := h.snapshot()
 				h.stdout.Reset()
-				args := []string{"--dry-run"}
+				args := []string{"--dry-run", "--skill", "--skill-dir", filepath.Join(h.home, "agent", "skills")}
 				if configured {
 					args = append(args, "--port", "18471")
 				}
@@ -282,6 +286,9 @@ func TestSetupDryRun(t *testing.T) {
 					}
 				}
 				out := h.stdout.String()
+				if strings.Count(out, "skill: would write") != 2 {
+					t.Errorf("plan lacks the two skill files:\n%s", out)
+				}
 				if !strings.Contains(out, "would run: gh-run-tap doctor") {
 					t.Errorf("plan lacks the doctor line:\n%s", out)
 				}
@@ -308,15 +315,14 @@ func TestSetupUsage(t *testing.T) {
 	if code := h.setup(); code != ExitUsage {
 		t.Errorf("piped stdin: exit %d", code)
 	}
-	refused := map[string]bool{"--start-tunnel": true, "--skill": true, "--skill-dir": true}
+	refused := map[string]bool{"--start-tunnel": true}
 	many := []string{}
 	for i := 0; i < MaxTargets+1; i++ {
 		many = append(many, "--repo", fmt.Sprintf("o/r%d", i))
 	}
 	for _, args := range [][]string{
 		{"--start-tunnel", "tailscale"},
-		{"--skill"},
-		{"--skill-dir", "/tmp/x"},
+		{"--skill-dir", "rel/skills"},
 		{"--secret-store", "vault"},
 		{"--port", "0"},
 		{"--socket", "rel/tap.sock"},
@@ -760,7 +766,7 @@ func TestSetupMoveSecretToFile(t *testing.T) {
 // again.
 func TestSetupMoveSecretAsksOnce(t *testing.T) {
 	h := newHarness(t, "darwin")
-	if code := h.setup("--non-interactive"); code != ExitOK {
+	if code := h.setup("--non-interactive", "--skill"); code != ExitOK {
 		t.Fatalf("setup: exit %d\n%s", code, h.stderr)
 	}
 	h.sys.reset()

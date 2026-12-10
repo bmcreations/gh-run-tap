@@ -74,8 +74,8 @@ func TestDoctorPass(t *testing.T) {
 				wantStatus(t, r, "D3", StatusOK, h.secretPath())
 			}
 			wantStatus(t, r, "D8", StatusWarn, "no public URL")
-			if len(r.Checks) != 8 {
-				t.Errorf("%d checks, want 8 (D9 is not in this build, D10 needs --remote)", len(r.Checks))
+			if len(r.Checks) != 9 {
+				t.Errorf("%d checks, want 9 (D10 needs --remote)", len(r.Checks))
 			}
 		})
 	}
@@ -276,7 +276,7 @@ func TestDoctorJSON(t *testing.T) {
 	}
 	var checks []map[string]any
 	json.Unmarshal(raw["checks"], &checks)
-	if len(checks) != 8 {
+	if len(checks) != 9 {
 		t.Fatalf("%d checks", len(checks))
 	}
 	for i, c := range checks {

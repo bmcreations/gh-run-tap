@@ -85,7 +85,7 @@ func socketFlag(sock string, stderr io.Writer) (string, bool) {
 // reached, 1 when it refused the connection.
 func connectCode(cmd string, err error, stderr io.Writer) int {
 	if errors.Is(err, tapclient.ErrUnreachable) {
-		fmt.Fprintf(stderr, "gh-run-tap %s: %v; start it with gh-run-tap serve\n", cmd, tapclient.ErrUnreachable)
+		fmt.Fprintf(stderr, "gh-run-tap %s: %v; run gh-run-tap setup, or start it with gh-run-tap serve\n", cmd, tapclient.ErrUnreachable)
 		return exitUnreachable
 	}
 	fmt.Fprintf(stderr, "gh-run-tap %s: %s\n", cmd, tapclient.ErrText(err))

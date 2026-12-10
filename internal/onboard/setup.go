@@ -37,6 +37,9 @@ type setupOpts struct {
 	publicURL  string
 	allowTrial bool
 	targets    []target
+	// skill and skillDirs are --skill and --skill-dir (S8).
+	skill     bool
+	skillDirs []string
 }
 
 type multi []string
@@ -84,14 +87,12 @@ func parseSetup(e *Env, args []string) (setupOpts, int) {
 	fs.BoolVar(&o.allowTrial, "allow-trial-url", false, "register a webhook against a trycloudflare.com or smee.io URL")
 	fs.Var(&repos, "repo", "create a webhook on owner/name (repeatable)")
 	fs.Var(&orgs, "org", "create a webhook on an organization")
-	// Steps S5 and S8 arrive in later builds.
-	var later multi
+	var skillDirs multi
+	fs.BoolVar(&o.skill, "skill", false, "install the agent skill to ~/.agents/skills")
+	fs.Var(&skillDirs, "skill-dir", "also install the agent skill into this skills directory (repeatable)")
+	// Step S5 arrives in a later build.
 	fs.String("start-tunnel", "", "start a tunnel: tailscale ("+notBuilt+")")
-	fs.Bool("skill", false, "install the agent skill ("+notBuilt+")")
-	fs.Var(&later, "skill-dir", "install the agent skill into this directory ("+notBuilt+")")
-	code := parseFlags(fs, args, map[string]bool{
-		"start-tunnel": true, "skill": true, "skill-dir": true,
-	}, e.Stderr)
+	code := parseFlags(fs, args, map[string]bool{"start-tunnel": true}, e.Stderr)
 	if code >= 0 {
 		return o, code
 	}
@@ -135,6 +136,12 @@ func parseSetup(e *Env, args []string) (setupOpts, int) {
 	if o.port < 1 || o.port > 65535 {
 		return o, usageError(e.Stderr, "setup", "--port %d is out of range", o.port)
 	}
+	for _, d := range skillDirs {
+		if !filepath.IsAbs(d) {
+			return o, usageError(e.Stderr, "setup", "--skill-dir %q must be an absolute path", d)
+		}
+		o.skillDirs = append(o.skillDirs, filepath.Clean(d))
+	}
 	if o.socket != "" && !filepath.IsAbs(o.socket) {
 		return o, usageError(e.Stderr, "setup", "--socket must be an absolute path")
 	}
@@ -160,6 +167,9 @@ type setupRun struct {
 	urlChanged bool
 	// hooksFailed is set when S6 or S7 failed for any target.
 	hooksFailed bool
+	// skillFailed is set when S8 could not write a skill file, or found a
+	// target it cannot use when the skill was asked for.
+	skillFailed bool
 }
 
 // Setup runs gh-run-tap setup with args (slice 3 spec section 4). A
@@ -284,6 +294,13 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
+	// S8: agent skill.
+	s.skillStep(ctx)
+	if ctx.Err() != nil {
+		s.printSummary()
+		return interrupted(ctx)
+	}
+
 	// S9: doctor. A dry run stops at the plan: doctor reads the secret
 	// with security find-generic-password -w, which is not on the
 	// read-only probe list of section 4.1.
@@ -296,7 +313,7 @@ func (s *setupRun) run(ctx context.Context) int {
 	fmt.Fprintln(s.e.Stdout)
 	rep := runDoctor(ctx, s.e, doctorOpts{socket: s.o.socket})
 	rep.writeText(s.e.Stdout)
-	if !rep.OK || s.hooksFailed {
+	if !rep.OK || s.hooksFailed || s.skillFailed {
 		return ExitFailed
 	}
 	return ExitOK

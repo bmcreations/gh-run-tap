@@ -11,7 +11,7 @@ The design and its open questions are in [docs/spec.md](docs/spec.md) and [docs/
 
 ## Status
 
-Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version` and the release pipeline. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts, launchd and auto-start, and secret rotation. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
+Built: the daemon with its Keychain and file secret sources and `--log-file`, the MCP channel adapter with plugin packaging, `stream`, `wait`, `t3`, `version`, the release pipeline, and `setup`, `doctor` and `uninstall`. `t3` has run only against a fake `t3` script so far; whether `t3 thread show` exits non-zero for a missing thread is still open (slice 2 spec, M1). Not built yet: persistence across restarts, secret rotation and `setup --start-tunnel`. Everything is in memory, so a daemon restart forgets runs and subscriptions. The daemon makes no outbound requests.
 
 ## Install
 
@@ -24,6 +24,19 @@ go install github.com/bmcreations/gh-run-tap/cmd/gh-run-tap@latest
 ```
 
 `gh-run-tap version` prints the version, commit and build date. A `go install` build reports `dev`. [docs/releasing.md](docs/releasing.md) covers cutting a release.
+
+Then connect an agent. The MCP routes below run `gh-run-tap mcp` from the binary you just installed; none of them downloads one.
+
+- Claude Code: `/plugin marketplace add bmcreations/gh-run-tap`, then `/plugin install gh-run-tap@gh-run-tap`. The plugin carries the MCP server and the `gh-run-tap` skill, which tells the agent when to wait on a run and how to read the result.
+- Other agents that load skills: `npx skills add bmcreations/gh-run-tap` should find the skill through `.claude-plugin/marketplace.json` and install it, without the MCP server. Nobody has run it against this repository yet; `gh-run-tap setup` below installs the same skill.
+- Cursor: open `cursor://anysphere.cursor-deeplink/mcp/install?name=gh-run-tap&config=eyJjb21tYW5kIjoiZ2gtcnVuLXRhcCIsImFyZ3MiOlsibWNwIl19` to add the MCP server.
+- Any other MCP client: add a stdio server that runs `gh-run-tap mcp`. `server.json` describes it for the MCP Registry as `io.github.bmcreations/gh-run-tap`; it has not been published there yet.
+
+```json
+{ "mcpServers": { "gh-run-tap": { "command": "gh-run-tap", "args": ["mcp"] } } }
+```
+
+Last, run `gh-run-tap setup` in a terminal. It stores a webhook secret, installs the daemon as a LaunchAgent on macOS or a systemd user service on Linux, creates the webhook on the repositories or organization you name once it has a public URL, and installs the skill to `~/.agents/skills/gh-run-tap`. `gh-run-tap doctor` checks each piece. `gh-run-tap uninstall` removes the service. The webhooks setup created, the skill and the secret go too only when you pass `--hooks`, `--skill` or `--secret`, or type yes when it asks about each.
 
 ## Build and test
 

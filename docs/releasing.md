@@ -32,6 +32,8 @@ HOMEBREW_TAP_TOKEN=dummy goreleaser release --snapshot --clean --skip=publish
 
 Do not push a tag until PR 3 of the slice 3 spec has merged. The formula's caveat tells people to run `gh-run-tap setup`, and that command arrives in PR 3.
 
+Before tagging, set the new version in `server.json` and in `plugins/gh-run-tap/.cursor-plugin/plugin.json`. A root test fails when the two differ. The Claude Code `plugin.json` has no version on purpose: without one, Claude Code updates the plugin on each commit instead of waiting for a bump.
+
 From an up-to-date `main` whose CI passed:
 
 ```sh
@@ -63,3 +65,34 @@ gh-run-tap version
 The formula's `brew test` runs `gh-run-tap version` and expects the release's version in the output.
 
 `go install github.com/bmcreations/gh-run-tap/cmd/gh-run-tap@latest` keeps working. Its binary is not stamped, so `gh-run-tap version` reports `dev`.
+
+## Listings
+
+Each listing below is a manual step in a web portal or CLI, and none has been done yet. They point people at the repository; none of them hosts a download (choice 11.4).
+
+### Claude plugin directory
+
+Not done.
+
+1. Run `claude plugin validate --strict .` and `claude plugin validate --strict ./plugins/gh-run-tap` and fix anything they report. With Claude Code 2.1.340 both fail on one warning, the missing `version` in `plugin.json`, and the plugin check also warns that there is no icon. Adding a version means bumping it on every release, since Claude Code then updates the plugin only when the version changes; decide that before submitting.
+2. Submit the repository at claude.ai/directory/manage. Submission needs a paid Claude plan.
+
+People can install from the repository's own marketplace without this listing: `/plugin marketplace add bmcreations/gh-run-tap`.
+
+### Cursor marketplace
+
+Not done.
+
+1. Check that `plugins/gh-run-tap/.cursor-plugin/plugin.json` carries the release version.
+2. Submit the repository at cursor.com/marketplace/publish.
+
+### MCP Registry
+
+Not done. `mcp-publisher` reads `server.json` at the repository root.
+
+1. `mcp-publisher init` only if `server.json` has to be regenerated; the committed file already passes the root tests.
+2. `mcp-publisher login github`, signed in as a member of the `bmcreations` organization, since the name `io.github.bmcreations/gh-run-tap` is checked against that GitHub namespace.
+3. `mcp-publisher publish`.
+4. Confirm the entry: `curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.bmcreations/gh-run-tap"`.
+
+Publish again after each tag, once `server.json` has the new version.
