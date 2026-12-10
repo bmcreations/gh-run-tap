@@ -177,7 +177,8 @@ func TestSetupPublicURL(t *testing.T) {
 		t.Errorf("same URL:\n%s", h.output())
 	}
 
-	// A new URL replaces the host and warns about the restart.
+	// A new URL replaces the host and says the daemon restarts. State
+	// survives the restart, so the warning no longer says it empties.
 	h.stdout.Reset()
 	h.stderr.Reset()
 	if code := h.setup("--non-interactive", "--public-url", "https://other.example.com:8443/webhook"); code != ExitOK {
@@ -186,8 +187,8 @@ func TestSetupPublicURL(t *testing.T) {
 	if st := h.state(); !reflect.DeepEqual(st.AllowHosts, []string{"other.example.com:8443"}) {
 		t.Errorf("allow hosts = %q", st.AllowHosts)
 	}
-	if !strings.Contains(h.output(), "dedupe set and state cache") {
-		t.Errorf("no restart warning:\n%s", h.output())
+	if out := h.output(); !strings.Contains(out, "restarts with the new allow-host.") || strings.Contains(out, "dedupe set") {
+		t.Errorf("restart note:\n%s", out)
 	}
 	b, _ = os.ReadFile(h.unitPath())
 	if strings.Contains(string(b), "hooks.example.com") || !strings.Contains(string(b), "other.example.com:8443") {
@@ -1181,7 +1182,7 @@ func TestDoctorHooks(t *testing.T) {
 		h := withURL(t)
 		r := remote(h)
 		wantStatus(t, r, "D10", StatusOK, "")
-		if len(r.Checks) != 10 {
+		if len(r.Checks) != 11 {
 			t.Errorf("%d checks", len(r.Checks))
 		}
 	})

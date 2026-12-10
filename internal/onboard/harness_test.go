@@ -381,11 +381,16 @@ func (h *harness) probe(ctx context.Context, sock string) (*hub.Status, error) {
 	if !h.sys.loaded || h.sys.broken {
 		return nil, errors.New("dial unix " + sock + ": connect: no such file or directory")
 	}
+	// The fake daemon has persistence on and found no file to load.
+	absent := &hub.PersistStatus{Loaded: hub.LoadedAbsent}
 	if h.sys.gh.hub == nil {
-		return &hub.Status{StartedAt: h.sys.startedAt, Rejections: map[string]uint64{}}, nil
+		return &hub.Status{StartedAt: h.sys.startedAt, Rejections: map[string]uint64{}, Persist: absent}, nil
 	}
 	st := h.sys.gh.hub.Status()
 	st.StartedAt = h.sys.startedAt
+	if st.Persist == nil {
+		st.Persist = absent
+	}
 	return &st, nil
 }
 

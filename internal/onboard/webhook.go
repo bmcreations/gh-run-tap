@@ -87,7 +87,7 @@ func (s *setupRun) restartWarning() string {
 	if !s.urlChanged {
 		return ""
 	}
-	return " The public URL changed, so the daemon restarts with the new allow-host; a restart empties its dedupe set and state cache."
+	return " The public URL changed, so the daemon restarts with the new allow-host."
 }
 
 // checkTargets refuses, before any step runs, a --non-interactive run that
