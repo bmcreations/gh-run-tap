@@ -60,7 +60,7 @@ func Doctor(ctx context.Context, e *Env, args []string) int {
 	fs.BoolVar(&o.json, "json", false, "print the report as JSON")
 	fs.StringVar(&o.socket, "socket", "", "daemon socket path (default: the one setup recorded, else ~/.gh-run-tap/tap.sock)")
 	fs.BoolVar(&o.remote, "remote", false, "also check recorded webhooks on GitHub")
-	if code := parseFlags(fs, args, nil, e.Stderr); code >= 0 {
+	if code := parseFlags(fs, args, e.Stderr); code >= 0 {
 		return code
 	}
 	if o.socket != "" && !filepath.IsAbs(o.socket) {
@@ -112,7 +112,7 @@ func runDoctor(ctx context.Context, e *Env, o doctorOpts) Report {
 		d.stateNote(d.service(ctx)),
 		d6,
 		d.receiver(status),
-		d.publicURL(),
+		d.publicURL(ctx),
 		d.skill(),
 	}
 	if o.remote {

@@ -24,10 +24,6 @@ import (
 // characters, twice the daemon's minimum (section 10).
 const SecretBytes = 32
 
-// notBuilt names flags that parse but whose steps arrive in a later build
-// (slice 3 spec section 12, PRs 4 to 6).
-const notBuilt = "is not available in this build"
-
 type setupOpts struct {
 	dryRun, nonInteractive, noService bool
 	secretStore                       string
@@ -40,6 +36,8 @@ type setupOpts struct {
 	// skill and skillDirs are --skill and --skill-dir (S8).
 	skill     bool
 	skillDirs []string
+	// startTunnel is --start-tunnel (S5), or tailscale after a typed y.
+	startTunnel string
 }
 
 type multi []string
@@ -53,22 +51,15 @@ func usageError(w io.Writer, cmd, format string, a ...any) int {
 	return ExitUsage
 }
 
-// parseFlags parses args and refuses positional arguments and any flag in
-// later, which this build parses but cannot run.
-func parseFlags(fs *flag.FlagSet, args []string, later map[string]bool, w io.Writer) int {
+// parseFlags parses args and refuses positional arguments.
+func parseFlags(fs *flag.FlagSet, args []string, w io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
 	if fs.NArg() > 0 {
 		return usageError(w, fs.Name(), "unexpected argument %q", fs.Arg(0))
 	}
-	code := -1
-	fs.Visit(func(f *flag.Flag) {
-		if code < 0 && later[f.Name] {
-			code = usageError(w, fs.Name(), "--%s %s", f.Name, notBuilt)
-		}
-	})
-	return code
+	return -1
 }
 
 func parseSetup(e *Env, args []string) (setupOpts, int) {
@@ -90,11 +81,13 @@ func parseSetup(e *Env, args []string) (setupOpts, int) {
 	var skillDirs multi
 	fs.BoolVar(&o.skill, "skill", false, "install the agent skill to ~/.agents/skills")
 	fs.Var(&skillDirs, "skill-dir", "also install the agent skill into this skills directory (repeatable)")
-	// Step S5 arrives in a later build.
-	fs.String("start-tunnel", "", "start a tunnel: tailscale ("+notBuilt+")")
-	code := parseFlags(fs, args, map[string]bool{"start-tunnel": true}, e.Stderr)
+	fs.StringVar(&o.startTunnel, "start-tunnel", "", "publish /webhook with a tunnel: tailscale (Funnel on port 443)")
+	code := parseFlags(fs, args, e.Stderr)
 	if code >= 0 {
 		return o, code
+	}
+	if o.startTunnel != "" && o.startTunnel != TunnelTailscale {
+		return o, usageError(e.Stderr, "setup", "--start-tunnel must be %s, not %q", TunnelTailscale, o.startTunnel)
 	}
 	if rawURL != "" {
 		u, err := parsePublicURL(rawURL)
@@ -170,6 +163,11 @@ type setupRun struct {
 	// skillFailed is set when S8 could not write a skill file, or found a
 	// target it cannot use when the skill was asked for.
 	skillFailed bool
+	// tunnel is S1's tailscale probe, nil when S5 does not run.
+	tunnel *tunnelProbe
+	// tunnelFailed is set when S5 could not start or check the Funnel. S6
+	// is then skipped (section 4.2).
+	tunnelFailed bool
 }
 
 // Setup runs gh-run-tap setup with args (slice 3 spec section 4). A
@@ -248,6 +246,9 @@ func (s *setupRun) run(ctx context.Context) int {
 	if code := s.checkTargets(); code >= 0 {
 		return code
 	}
+	if code := s.tunnelPreflight(ctx); code >= 0 {
+		return code
+	}
 	if s.o.dryRun {
 		s.plan("dry run: nothing below has been done")
 	}
@@ -261,8 +262,22 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
-	// S3: public URL.
-	if code := s.publicURLStep(ctx); code != ExitOK {
+	// S5: Tailscale Funnel, only with --start-tunnel tailscale or a typed
+	// y. It runs before S3, so S3 records the Funnel's URL only once the
+	// Funnel serves it.
+	if code := s.tunnelStep(ctx); code != ExitOK {
+		return code
+	}
+	if ctx.Err() != nil {
+		s.printSummary()
+		return interrupted(ctx)
+	}
+
+	// S3: public URL. A failed S5 leaves the saved URL and allow-hosts as
+	// they were.
+	if s.tunnelFailed {
+		s.note("public URL: unchanged; the Funnel did not start")
+	} else if code := s.publicURLStep(ctx); code != ExitOK {
 		return code
 	}
 
@@ -284,9 +299,25 @@ func (s *setupRun) run(ctx context.Context) int {
 		return interrupted(ctx)
 	}
 
+	// S5, second half: point a Funnel setup started at a new --port, now
+	// that the daemon listens there.
+	if code := s.tunnelMoveStep(ctx); code != ExitOK {
+		return code
+	}
+	if ctx.Err() != nil {
+		s.printSummary()
+		return interrupted(ctx)
+	}
+
 	// S6 and S7: webhooks, last, so a failed run never leaves GitHub
-	// posting to a receiver that is not there.
-	if code := s.hooksStep(ctx); code != ExitOK {
+	// posting to a receiver that is not there. A failed S5 skips them.
+	if s.tunnelFailed {
+		if len(s.o.targets) > 0 {
+			s.hookFail("webhooks: not created: the Funnel did not start")
+		} else if s.interactive() {
+			s.note("webhooks: skipped; the Funnel did not start")
+		}
+	} else if code := s.hooksStep(ctx); code != ExitOK {
 		return code
 	}
 	if ctx.Err() != nil {
@@ -313,7 +344,7 @@ func (s *setupRun) run(ctx context.Context) int {
 	fmt.Fprintln(s.e.Stdout)
 	rep := runDoctor(ctx, s.e, doctorOpts{socket: s.o.socket})
 	rep.writeText(s.e.Stdout)
-	if !rep.OK || s.hooksFailed || s.skillFailed {
+	if !rep.OK || s.hooksFailed || s.skillFailed || s.tunnelFailed {
 		return ExitFailed
 	}
 	return ExitOK

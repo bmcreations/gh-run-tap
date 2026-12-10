@@ -18,7 +18,7 @@ import (
 )
 
 type uninstallOpts struct {
-	dryRun, nonInteractive, secret, skill, hooks bool
+	dryRun, nonInteractive, secret, skill, hooks, tunnel bool
 }
 
 type uninstallRun struct {
@@ -45,7 +45,8 @@ func Uninstall(ctx context.Context, e *Env, args []string) int {
 	fs.BoolVar(&o.secret, "secret", false, "remove the webhook secret")
 	fs.BoolVar(&o.skill, "skill", false, "remove the installed agent skill files")
 	fs.BoolVar(&o.hooks, "hooks", false, "delete the webhooks setup created; adopted ones are left")
-	if code := parseFlags(fs, args, nil, e.Stderr); code >= 0 {
+	fs.BoolVar(&o.tunnel, "tunnel", false, "remove the /webhook handler of the Tailscale Funnel setup started; an adopted one is left")
+	if code := parseFlags(fs, args, e.Stderr); code >= 0 {
 		return code
 	}
 	if !o.nonInteractive && !o.dryRun && !e.StdinTTY {
@@ -103,7 +104,7 @@ func (u *uninstallRun) run(ctx context.Context) int {
 	}
 	u.st = st
 
-	for _, step := range []func(context.Context){u.hooks, u.service, u.skills, u.secretStep} {
+	for _, step := range []func(context.Context){u.hooks, u.tunnel, u.service, u.skills, u.secretStep} {
 		step(ctx)
 		if ctx.Err() != nil || u.failed || u.halted {
 			// Anything not yet reversed stays recorded.
@@ -114,9 +115,6 @@ func (u *uninstallRun) run(ctx context.Context) int {
 			}
 			return u.finish(ctx)
 		}
-	}
-	if u.st.Tunnel.StartedBySetup {
-		u.note("tunnel: setup started a %s tunnel; uninstall leaves it running. Stop it yourself if nothing else uses it", u.st.Tunnel.Kind)
 	}
 	u.stateFile(exists)
 	return u.finish(ctx)
@@ -496,7 +494,12 @@ func (u *uninstallRun) stateFile(exists bool) {
 		}
 	}
 	u.st.Hooks = hooks
-	keep := u.st.SecretCreated || len(u.st.Skills) > 0 || len(u.st.Hooks) > 0
+	// So is an adopted Funnel. One setup started and uninstall left stays
+	// recorded, so a later uninstall --tunnel can remove it.
+	if !u.st.Tunnel.StartedBySetup {
+		u.st.Tunnel = TunnelState{}
+	}
+	keep := u.st.SecretCreated || len(u.st.Skills) > 0 || len(u.st.Hooks) > 0 || u.st.Tunnel.StartedBySetup
 	switch {
 	case u.o.dryRun && keep:
 		u.note("state: keep %s for what is left", u.e.statePath())

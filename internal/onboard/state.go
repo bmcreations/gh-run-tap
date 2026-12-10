@@ -61,10 +61,17 @@ type ServiceState struct {
 	Socket   string `json:"socket,omitempty"`
 }
 
-// TunnelState records a tunnel setup started. Nothing writes it yet.
+// TunnelState records the Funnel S5 started or adopted. StartedBySetup is
+// true only for one setup started, the only kind uninstall --tunnel
+// removes. The other fields are what that removal checks: the /webhook
+// handler on Host:HTTPSPort still proxies to Target.
 type TunnelState struct {
 	Kind           string `json:"kind"`
 	StartedBySetup bool   `json:"started_by_setup"`
+	HTTPSPort      int    `json:"https_port,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Host           string `json:"host,omitempty"`
+	Target         string `json:"target,omitempty"`
 }
 
 // HookState records one webhook setup created or adopted. Created is
