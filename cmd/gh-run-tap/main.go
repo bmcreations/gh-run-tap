@@ -21,11 +21,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sort"
 	"syscall"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -208,6 +208,7 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 	defer signal.Stop(sigs)
 	d, err := daemon.Start(daemon.Config{
 		Secret: s, Port: *port, AllowHosts: hosts, SocketPath: *sock, Logger: log,
+		StatePath: filepath.Join(filepath.Dir(*sock), daemon.StateFile),
 	})
 	if err != nil {
 		return fail(err)
@@ -221,9 +222,7 @@ func serve(args []string, getenv func(string) string, log *slog.Logger, stderr i
 		log.Error("listener stopped", "err", err.Error())
 		code = 1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := d.Close(ctx); err != nil {
+	if err := d.Close(); err != nil {
 		log.Warn("shutdown", "err", err.Error())
 	}
 	return code

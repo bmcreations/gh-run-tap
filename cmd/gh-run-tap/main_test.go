@@ -143,6 +143,11 @@ func serveUntilSignal(t *testing.T, cmd *exec.Cmd, out *bytes.Buffer, sock strin
 	if _, err := os.Stat(sock); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("socket left behind: %v", err)
 	}
+	// The shutdown snapshot lands beside the socket, never in the real
+	// ~/.gh-run-tap.
+	if fi, err := os.Stat(filepath.Join(filepath.Dir(sock), "state.json")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("state file beside the socket: %v, %v", fi, err)
+	}
 }
 
 // writeSecretFile puts value in home/.gh-run-tap/secret at mode.
