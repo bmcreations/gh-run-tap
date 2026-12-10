@@ -89,7 +89,7 @@ Non-goals:
 
 ### 3.3 Loading and recovery
 
-At start, before the listeners open:
+At start, after the socket listener has checked the directory and taken the instance lock, and before either listener serves a request:
 
 1. Remove leftover `state.json.tmp-*` files.
 2. Absent file: start empty.
