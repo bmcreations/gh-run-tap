@@ -337,7 +337,13 @@ func funnelURL(host string) string { return "https://" + host + WebhookPath }
 func (s *setupRun) tunnelPreflight(ctx context.Context) int {
 	rec := s.st.Tunnel
 	if s.o.startTunnel == "" && rec.Kind == TunnelTailscale && rec.Target != "" && rec.Target != funnelTarget(s.o.port) {
-		if rec.StartedBySetup && s.interactive() {
+		url := s.o.publicURL
+		if url == "" {
+			url = s.st.PublicURL
+		}
+		// A move records the Funnel's URL, so it is offered only while the
+		// Funnel carries the public URL.
+		if rec.StartedBySetup && carriesURL(rec, url) && s.interactive() {
 			yes := s.ask.ask(fmt.Sprintf("The Funnel setup started proxies to %s. Point it at %s?", rec.Target, funnelTarget(s.o.port)), false)
 			if ctx.Err() != nil {
 				return s.stopped(ctx)
@@ -347,7 +353,7 @@ func (s *setupRun) tunnelPreflight(ctx context.Context) int {
 			}
 		}
 		if s.o.startTunnel == "" {
-			s.note("tunnel: %s", s.staleFunnel(rec))
+			s.note("tunnel: %s", s.staleFunnel(rec, url))
 		}
 	}
 	if s.o.startTunnel == "" && s.interactive() && s.o.publicURL == "" && s.st.PublicURL == "" && rec.Kind == "" {
@@ -392,10 +398,29 @@ func moveCommand(port int) string {
 	return c
 }
 
+// carriesURL reports whether url, the public URL webhooks go to, is the
+// URL of the Funnel rec records. An empty url has nothing to replace.
+func carriesURL(rec TunnelState, url string) bool {
+	return url == "" || sameURL(url, funnelURL(rec.Host))
+}
+
+// removeCommand is the command that removes the Funnel rec records.
+func removeCommand(rec TunnelState) string {
+	if rec.StartedBySetup {
+		return "gh-run-tap uninstall --tunnel"
+	}
+	return offCommand()
+}
+
 // staleFunnel says that rec, a Funnel left on its old target, no longer
-// matches the daemon on --port, and how to fix it.
-func (s *setupRun) staleFunnel(rec TunnelState) string {
+// matches the daemon on --port, and how to fix it. When url, the public
+// URL, is not the Funnel's, moving it would replace url, so the fix is to
+// remove it.
+func (s *setupRun) staleFunnel(rec TunnelState, url string) string {
 	want := funnelTarget(s.o.port)
+	if !carriesURL(rec, url) {
+		return fmt.Sprintf("the Funnel on %s proxies to %s, not %s, and no longer carries the public URL %s; left it. To remove it: %s", displayURL(funnelURL(rec.Host)), rec.Target, want, displayURL(url), removeCommand(rec))
+	}
 	if !rec.StartedBySetup {
 		return fmt.Sprintf("the Funnel setup adopted proxies to %s, not %s; setup changes no Funnel it did not start. To move it, run: %s", rec.Target, want, enableCommand(want))
 	}
@@ -418,15 +443,24 @@ func (s *setupRun) tunnelStep(ctx context.Context) int {
 	}
 	rec := TunnelState{Kind: TunnelTailscale, HTTPSPort: FunnelHTTPSPort, Path: WebhookPath, Host: p.host, Target: p.target}
 	if p.use == funnelOurs {
-		if s.st.Tunnel.Kind == TunnelTailscale && s.st.Tunnel.Host == p.host && s.st.Tunnel.Target == p.target {
+		prev := s.st.Tunnel
+		if prev.Kind == TunnelTailscale && prev.Host == p.host && prev.Target == p.target {
 			// A rerun keeps the record, so a Funnel setup started stays
 			// setup's to stop.
 			s.note("tunnel: Funnel serves %s (saved)", displayURL(funnelURL(p.host)))
 			return ExitOK
 		}
+		// A move cut short after the enable left setup's handler on the
+		// new target; it stays setup's to stop.
+		moved := prev.Kind == TunnelTailscale && prev.Host == p.host && prev.Path == WebhookPath && prev.StartedBySetup
+		rec.StartedBySetup = moved
 		s.st.Tunnel = rec
 		if err := s.saveState(); err != nil {
 			return s.fail("%v", err)
+		}
+		if moved {
+			s.note("tunnel: Funnel serves %s and proxies to %s; recorded the new target", displayURL(funnelURL(p.host)), p.target)
+			return ExitOK
 		}
 		s.note("tunnel: Funnel already serves %s; adopted, so uninstall leaves it", displayURL(funnelURL(p.host)))
 		return ExitOK
@@ -483,15 +517,20 @@ func (s *setupRun) tunnelMoveStep(ctx context.Context) int {
 	if p == nil || p.use != funnelMoved {
 		return ExitOK
 	}
+	// A recorded daemon on another port keeps its Funnel, even with --no-service.
+	svc := s.st.Service
+	if s.o.dryRun && !s.o.noService {
+		// S4's dry run records nothing; the real run records the service
+		// on --port.
+		svc = &ServiceState{Port: s.o.port}
+	}
+	if (svc != nil && svc.Port != s.o.port) || (svc == nil && !s.o.noService) {
+		s.note("tunnel: left the Funnel proxying to %s: the service is not on port %d", p.from, s.o.port)
+		return ExitOK
+	}
 	enable := p.ts.enableCmd(p.target)
 	if s.o.dryRun {
 		s.plan("tunnel: would run %s, moving the Funnel from %s", describe(enable), p.from)
-		return ExitOK
-	}
-	// A recorded daemon on another port keeps its Funnel, even with --no-service.
-	svc := s.st.Service
-	if (svc != nil && svc.Port != s.o.port) || (svc == nil && !s.o.noService) {
-		s.note("tunnel: left the Funnel proxying to %s: the service is not on port %d", p.from, s.o.port)
 		return ExitOK
 	}
 	cfg, err := p.ts.serveStatus(ctx)
@@ -673,6 +712,10 @@ func (d *doctor) funnelMissing(ctx context.Context) (why, fix string) {
 		want = funnelTarget(sv.Port)
 		if want != t.Target && cfg.serves(t.Host, t.Target) {
 			why = fmt.Sprintf("the Funnel on %s%s proxies to %s, but the daemon listens on port %d", hostPort(t.Host), WebhookPath, t.Target, sv.Port)
+			if !carriesURL(t, d.st.PublicURL) {
+				// Moving it would replace the saved public URL.
+				return why + ", and it no longer carries the public URL", "run " + removeCommand(t)
+			}
 			if !t.StartedBySetup {
 				return why, "run " + enableCommand(want)
 			}

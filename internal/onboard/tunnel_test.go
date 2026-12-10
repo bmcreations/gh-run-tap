@@ -1047,6 +1047,98 @@ func TestFunnelMove(t *testing.T) {
 			t.Error("dry run changed files")
 		}
 	})
+	t.Run("dry run no-service", func(t *testing.T) {
+		// The real run leaves the Funnel with the recorded daemon, so the
+		// dry run plans no move.
+		h, _ := funneled(t)
+		if code := h.setup("--dry-run", "--no-service", "--start-tunnel", "tailscale", "--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s", code, h.stderr)
+		}
+		out := h.stdout.String()
+		if !strings.Contains(out, "tunnel: left the Funnel proxying to http://127.0.0.1:18470/webhook: the service is not on port 19000") || strings.Contains(out, "moving the Funnel") {
+			t.Errorf("stdout:\n%s", out)
+		}
+	})
+	t.Run("enable leaves the handler", func(t *testing.T) {
+		h, ts := funneled(t)
+		ts.enableNoop = true
+		if code := funnelSetup(h, "--port", "19000"); code != ExitFailed {
+			t.Errorf("exit %d", code)
+		}
+		if got := h.tsMutating(); !reflect.DeepEqual(got, []string{tsMove}) {
+			t.Errorf("mutating = %q", got)
+		}
+		if tun := h.state().Tunnel; tun.Target != funnelTarget(DefaultPort) || !tun.StartedBySetup {
+			t.Errorf("tunnel = %+v", tun)
+		}
+		if !strings.Contains(h.stdout.String(), "tunnel: Funnel not moved") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+	})
+	t.Run("interrupted move", func(t *testing.T) {
+		// The enable moved the handler, but the record kept the old target.
+		h, ts := funneled(t)
+		ts.web[tsHost+":443"]["/webhook"] = movedTarget
+		if code := funnelSetup(h, "--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		if got := h.tsMutating(); len(got) != 0 {
+			t.Errorf("mutating = %q", got)
+		}
+		if tun := h.state().Tunnel; tun.Target != movedTarget || !tun.StartedBySetup {
+			t.Errorf("tunnel = %+v", tun)
+		}
+		if !strings.Contains(h.stdout.String(), "recorded the new target") {
+			t.Errorf("stdout:\n%s", h.stdout)
+		}
+	})
+	t.Run("public URL not the Funnel's", func(t *testing.T) {
+		// The user moved webhooks to their own URL and left the Funnel up.
+		h, ts := funneled(t)
+		const own = "https://hooks.example.com/webhook"
+		if code := h.setup("--non-interactive", "--public-url", own); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		before := h.state()
+		h.stdout.Reset()
+		h.stderr.Reset()
+		h.sys.reset()
+		// Keep the URL, replace the unit, no webhook, no skill.
+		h.interactive("", "y", "", "n")
+		if code := h.setup("--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		if strings.Contains(h.stderr.String(), "Point it at") {
+			t.Errorf("asked to move the Funnel:\n%s", h.stderr)
+		}
+		if got := h.tsMutating(); len(got) != 0 {
+			t.Errorf("mutating = %q", got)
+		}
+		st := h.state()
+		if st.PublicURL != own || !reflect.DeepEqual(st.AllowHosts, before.AllowHosts) {
+			t.Errorf("public URL = %q, allow hosts = %q; want %q, %q", st.PublicURL, st.AllowHosts, own, before.AllowHosts)
+		}
+		if ts.web[tsHost+":443"]["/webhook"] != funnelTarget(DefaultPort) {
+			t.Errorf("handler moved: %v", ts.web)
+		}
+		out := h.stdout.String()
+		want := "no longer carries the public URL " + own + "; left it. To remove it: gh-run-tap uninstall --tunnel"
+		if !strings.Contains(out, want) || strings.Contains(out, "--start-tunnel") {
+			t.Errorf("stdout:\n%s", out)
+		}
+		c := check(t, h.report(), "D8")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "no longer carries the public URL") || c.Fix != "run gh-run-tap uninstall --tunnel" {
+			t.Errorf("D8 = %+v", c)
+		}
+		// Without a terminal the advice is the same.
+		h.stdout.Reset()
+		if code := h.setup("--non-interactive", "--port", "19000"); code != ExitOK {
+			t.Fatalf("exit %d\n%s\n%s", code, h.stdout, h.stderr)
+		}
+		if out := h.stdout.String(); !strings.Contains(out, want) || strings.Contains(out, "--start-tunnel") {
+			t.Errorf("stdout:\n%s", out)
+		}
+	})
 }
 
 // off can exit 0 and leave the handler; uninstall reads it back, fails

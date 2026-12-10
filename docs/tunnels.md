@@ -116,6 +116,8 @@ gh-run-tap setup --start-tunnel tailscale --port 19000
 
 A Funnel `setup` adopted is never moved; `setup` prints the `tailscale funnel` command that would move it.
 
+If you later set your own URL with `--public-url`, the Funnel no longer carries it. A move would put the Funnel's URL back, so `setup` does not offer one and suggests `gh-run-tap uninstall --tunnel` instead.
+
 ### Why setup needs port 443 to itself
 
 Funnel is switched on for a host and port, not for a path. If another handler already serves `/` or `/app` on 443, turning Funnel on for `/webhook` publishes that handler too. `setup` refuses rather than publish something it did not set up. The one exception is its own handler with Funnel already on: the port is public already, so keeping the handler publishes nothing new.
