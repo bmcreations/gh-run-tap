@@ -278,12 +278,12 @@ The `status` reply gains two optional objects. Older clients ignore them.
 
 ```json
 "persist":   {"loaded":"ok|absent|bad|off","restored_runs":12,"restored_dedupe":80,"dropped":0,
-              "last_save_at":"…","save_errors":0},
+              "last_save_at":"…","save_errors":1,"last_save_failed":true},
 "reconcile": {"state":"ok","last_ok_at":"…","paused_until":null,"last_error":"http 401",
               "calls":412,"not_modified":380,"recovered":2,"recovered_since_delivery":0,"stuck":1}
 ```
 
-`last_error` is one of a fixed set (`http <code>`, `timeout`, `exit <n>`, `bad output`), never text from `gh`. `recovered_since_delivery` resets when a webhook delivery verifies.
+`last_save_failed` is present, and `true`, only while the newest save has failed; `save_errors` counts failed saves since start. `last_error` is one of a fixed set (`http <code>`, `timeout`, `exit <n>`, `bad output`), never text from `gh`. `recovered_since_delivery` resets when a webhook delivery verifies.
 
 | Check | OK | WARN | FAIL |
 |---|---|---|---|
