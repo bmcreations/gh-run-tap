@@ -1,6 +1,7 @@
 package daemon_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -419,6 +420,91 @@ func TestShutdownDeadlines(t *testing.T) {
 	}
 	if !bytes.Contains(b, []byte(`"just-before-signal"`)) || bytes.Contains(b, []byte(`"held"`)) {
 		t.Errorf("snapshot = %s", b)
+	}
+}
+
+// B24, the common case: a held connection overruns step 1 only, and the
+// final snapshot is on disk with the accepted delivery by the time Close
+// returns, so a process that exits right after Close keeps it.
+func TestShutdownHeldConnection(t *testing.T) {
+	const step = 300 * time.Millisecond
+	state := stateIn(t)
+	log := &logBuf{}
+	d := startState(t, state, testkit.Clock(testkit.Now), log, daemon.Hooks{Step: step})
+	postRun(t, d, "just-before-signal", testkit.Fixture(t, "completed.payload.json"))
+	held, err := net.Dial("tcp", d.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	fmt.Fprintf(held, "POST /webhook HTTP/1.1\r\nHost: %s\r\nContent-Length: 4096\r\n\r\n{", d.Addr())
+	time.Sleep(100 * time.Millisecond)
+
+	began := time.Now()
+	d.Close()
+	if took := time.Since(began); took < step || took > 2*step+time.Second {
+		t.Errorf("Close took %s, want one overrun of %s", took, step)
+	}
+	if n, s1 := log.count("shutdown step overran"), log.count(`step="stop intake"`); n != 1 || s1 != 1 {
+		t.Errorf("want one overrun line, for stop intake: %s", log)
+	}
+	b, err := os.ReadFile(state)
+	if err != nil || !bytes.Contains(b, []byte(`"just-before-signal"`)) {
+		t.Errorf("snapshot when Close returned = %s, %v", b, err)
+	}
+}
+
+// The status reply on the socket carries the persist object with the
+// spec's keys.
+func TestPersistOnTheWire(t *testing.T) {
+	state := stateIn(t)
+	if err := os.WriteFile(state, goodState(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := startState(t, state, testkit.Clock(testkit.Now), &logBuf{}, daemon.Hooks{})
+	if err := d.Close(); err != nil { // stamps last_save_at
+		t.Fatal(err)
+	}
+	d = startState(t, state, testkit.Clock(testkit.Now), &logBuf{}, daemon.Hooks{})
+	postRun(t, d, "on-the-wire", testkit.InProgress(t))
+	nc, err := net.Dial("unix", d.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	nc.SetDeadline(time.Now().Add(5 * time.Second))
+	r := bufio.NewReader(nc)
+	if _, err := r.ReadBytes('\n'); err != nil { // hello
+		t.Fatal(err)
+	}
+	fmt.Fprintln(nc, `{"op":"status"}`)
+	line, err := r.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply struct {
+		Status struct {
+			Persist map[string]json.RawMessage `json:"persist"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(line, &reply); err != nil {
+		t.Fatalf("%v: %s", err, line)
+	}
+	p := reply.Status.Persist
+	for _, k := range []string{"loaded", "restored_runs", "restored_dedupe", "dropped", "last_save_at", "save_errors"} {
+		if _, ok := p[k]; !ok {
+			t.Errorf("persist lacks %q: %s", k, line)
+		}
+	}
+	if string(p["loaded"]) != `"ok"` || string(p["restored_runs"]) != "1" {
+		t.Errorf("persist = %s", line)
+	}
+	// This process has not saved yet, so last_save_at is null.
+	if string(p["last_save_at"]) != "null" {
+		t.Errorf("last_save_at before any save: %s", line)
+	}
+	if _, ok := p["last_save_failed"]; ok {
+		t.Errorf("last_save_failed while no save failed: %s", line)
 	}
 }
 
