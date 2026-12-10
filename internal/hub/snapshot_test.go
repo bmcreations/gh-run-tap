@@ -463,6 +463,8 @@ func TestSnapshotSizeAtCaps(t *testing.T) {
 	}
 	size := len(marshal(t, snap))
 	t.Logf("B26: state file at caps = %d bytes (%.2f MiB)", size, float64(size)/(1<<20))
+	d, r := len(marshal(t, snap.Dedupe)), len(marshal(t, snap.Runs))
+	t.Logf("B26: dedupe %d bytes (%d per entry), runs %d bytes (%d per run)", d, d/len(snap.Dedupe), r, r/len(snap.Runs))
 	if size >= 16<<20 {
 		t.Fatalf("state file at caps is %d bytes, over 16 MiB", size)
 	}
