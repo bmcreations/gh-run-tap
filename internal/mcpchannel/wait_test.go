@@ -108,7 +108,7 @@ func TestWaitToolSchema(t *testing.T) {
 	if props["after"].(map[string]any)["maxLength"] != float64(2048) || props["pr"].(map[string]any)["minimum"] != float64(1) {
 		t.Errorf("after/pr = %v %v", props["after"], props["pr"])
 	}
-	want := []string{"changed", "cursor", "daemon", "gap", "next", "note", "outcome", "pending", "reason", "red", "replay", "runs", "runs_omitted", "waited_seconds"}
+	want := []string{"changed", "cursor", "daemon", "gap", "next", "note", "outcome", "pending", "reason", "red", "replay", "runs", "runs_omitted", "stuck", "waited_seconds"}
 	if out == nil || !reflect.DeepEqual(keys(out["properties"].(map[string]any)), want) {
 		t.Errorf("output schema = %v", out)
 	}

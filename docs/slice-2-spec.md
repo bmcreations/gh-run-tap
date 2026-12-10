@@ -109,7 +109,7 @@ The text after `run ` is the spec §3.2 line, passed through `event.Sanitize(lin
 
 `--json` prints one object per line: `{"type":"run",…}`, `{"type":"gap","reason":"reconnect"|"overflow","dropped":n}`, `{"type":"down"}`, `{"type":"expired"}`.
 
-A `run` object is the `RunState` projection, not the socket event. Fields: `repo`, `workflow`, `action`, `status`, `sha`, `url`, `line` (strings); `run_id`, `attempt` (integers); `conclusion`, `branch` (string or null); `updated_at` (RFC 3339); `age` (string, as in the line); `replay` (boolean).
+A `run` object is the `RunState` projection, not the socket event. Fields: `repo`, `workflow`, `action`, `status`, `sha`, `url`, `line` (strings); `run_id`, `attempt` (integers); `conclusion`, `branch` (string or null); `updated_at` (RFC 3339); `age` (string, as in the line); `replay` (boolean); `stuck_s` (integer) and `polled_at` (RFC 3339), present only on a stuck notice (spec §3.5).
 
 Every string is sanitized again with the Slice 1 caps (140, and 400 for `line` and `url`). `title` is absent (spec §3.1). The MCP tools' `RunState` becomes this type, which adds `repo`, `branch` and `replay` to their results and removes nothing.
 
@@ -162,6 +162,7 @@ Output schema (structured content; the CLI's `--json` prints the same object):
 | `changed` | `RunState[]` | The new states that met the condition. Empty on timeout |
 | `runs` | `RunState[]` | Latest state of every known run, most recent 64 by `updated_at` |
 | `runs_omitted`, `pending`, `red` | integer | Known runs left out of `runs`; known runs not `completed`; known runs that are red |
+| `stuck` | integer | Pending runs whose latest event is a stuck notice (spec §3.5). A stuck notice updates its run in place: it is not in `changed`, is never new to a cursor, and does not restart the settle window |
 | `replay` | boolean | True when every state in `changed` was already cached at subscribe |
 | `gap` | boolean | The daemon connection dropped during the call, or the daemon reported dropped events |
 | `daemon` | `connected` or `unreachable` | State at return |
@@ -170,7 +171,7 @@ Output schema (structured content; the CLI's `--json` prints the same object):
 | `note` | string, optional | The PR note of spec §3.3 |
 | `next` | string | Fixed text chosen by outcome, built from validated values only |
 
-`next` examples: on `red`, read the log with `gh run view <run_id> --log-failed` and call again with `after` for the rest; on `timeout` with `pending > 0`, call again with `after`; on `timeout` with no runs, check `list` for `last_delivery_at` and fall back to `gh run list --commit <sha>`; on `settled`, a reminder that runs not yet requested are invisible.
+`next` examples: on `red`, read the log with `gh run view <run_id> --log-failed` and call again with `after` for the rest; on `timeout` with `pending > 0`, call again with `after`; on `timeout` with `stuck > 0`, `N run(s) not completed yet, M unchanged for over the stuck threshold; timeout means not yet, not failure.` followed by the same call-again text; on `timeout` with no runs, check `list` for `last_delivery_at` and fall back to `gh run list --commit <sha>`; on `settled`, a reminder that runs not yet requested are invisible.
 
 Relation to the other tools:
 
@@ -236,11 +237,13 @@ Lint completed/success https://github.com/acme/app/actions/runs/1241
 
 The header is built from validated parts only: the repo, the key (hex, integer, or the sanitized workflow name) and a count. Run lines are the spec §3.2 line, sanitized again. At most 16 run lines and 8 KiB per message; the rest is summarized as `(+N more runs not shown)`. Other footers: `(the daemon connection dropped; earlier states may be missing)`, `(possible duplicate: an earlier send did not confirm)`, `(message budget spent: gh-run-tap t3 is stopping)`.
 
+A stuck notice (spec §3.5) is forwarded once per run, attempt and state, with or without `--all-states`, and costs a token and a message like any forwarded state. Its run line carries `(stuck <age>)`, and the message adds this footer, first among the footers: `stuck: not a new state. GitHub still reports the state above; the run may still finish.`
+
 A T3 message arrives as a turn, with no channel tag around it. The fixed header and the sanitizing of spec §4.4 are the only separation between repository text and the agent, so the header is not configurable.
 
 ### 6.4 Dedupe, coalescing, limits
 
-- **Dedupe.** A state is forwarded only when strictly newer than the last state forwarded for that run, live or replayed. This also covers a daemon restart, after which the hub can deliver a redelivery twice (spec §10.4).
+- **Dedupe.** A state is forwarded only when strictly newer than the last state forwarded for that run, live or replayed, except that a stuck notice for the state already forwarded goes out once (section 6.3). This also covers a daemon restart, after which the hub can deliver a redelivery twice (spec §10.4).
 - **Coalescing.** The first buffered state starts a 10 s window. Later states merge into the buffer, one entry per run, newest wins. The buffer holds 64 runs and drops the oldest past that, with a footer count. States replayed at start go out as one message.
 - **Token bucket.** Burst 3, refill one per 60 s. With no token, the buffer keeps merging until one arrives.
 - **Lifetime budget.** `--max-messages` counts sends that exited 0 or timed out. The last one carries the budget footer and the process exits 5.

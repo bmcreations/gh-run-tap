@@ -161,6 +161,8 @@ type Hub struct {
 	reconcile         *ReconcileReport
 	recovered         uint64
 	recoveredSinceDel uint64
+	// stuck counts stuck notices fired since start (section 5.2).
+	stuck uint64
 }
 
 // New returns an empty hub. now may be nil for time.Now.
@@ -411,6 +413,16 @@ func (h *Hub) Subscribe(sink Sink, r SubRequest) (Subscription, []*event.Event, 
 			c := st.ev.Clone()
 			c.Replay = true
 			c.SubIDs = []string{s.id}
+			if !st.stuckAt.IsZero() {
+				// A stuck entry replays as stuck, measured to now, so a
+				// subscriber that arrives after the notice still learns
+				// of it (slice 4 spec section 5.2).
+				c.StuckS = st.stuckS(now)
+				if !st.polledAt.IsZero() {
+					polled := st.polledAt
+					c.PolledAt = &polled
+				}
+			}
 			c.Line = event.Line(c, now)
 			replays = append(replays, c)
 		}

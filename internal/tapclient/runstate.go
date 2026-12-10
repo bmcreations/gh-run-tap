@@ -33,6 +33,10 @@ type RunState struct {
 	Age        string    `json:"age"`
 	URL        string    `json:"url"`
 	Replay     bool      `json:"replay"`
+	// StuckS and PolledAt are set when the daemon reports the run
+	// unchanged past the stuck threshold (slice 4 spec section 5.2).
+	StuckS   int64      `json:"stuck_s,omitempty"`
+	PolledAt *time.Time `json:"polled_at,omitempty"`
 }
 
 // State projects e. replay is ORed with e.Replay.
@@ -42,6 +46,7 @@ func State(e *event.Event, now time.Time, replay bool) RunState {
 		Workflow: e.Workflow, Action: e.Action, Conclusion: e.Conclusion,
 		Status: e.Status, SHA: e.SHA, Branch: e.Branch, UpdatedAt: e.UpdatedAt,
 		Age: event.Age(now.Sub(e.UpdatedAt)), URL: e.URL, Replay: replay || e.Replay,
+		StuckS: e.StuckS, PolledAt: e.PolledAt,
 	})
 }
 

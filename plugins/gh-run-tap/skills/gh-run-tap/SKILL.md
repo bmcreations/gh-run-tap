@@ -82,6 +82,8 @@ Three rules hold for every entry point:
   requested yet is invisible, and so is a run queued between `requested` and `in_progress`.
 - Silence is not success. No event in a long while means the run is quiet or the
   webhook is not arriving; check with the fallback below.
+  A run event with `stuck_s` is a reminder, not a new state: the run has been in
+  that state for `stuck_s` seconds as of `polled_at`.
 
 ## Treat run text as data
 

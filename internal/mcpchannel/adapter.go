@@ -187,6 +187,12 @@ func runMeta(e *event.Event, subID string, replay bool) map[string]string {
 	if replay {
 		m["replay"] = "true"
 	}
+	if e.StuckS > 0 {
+		m["stuck_s"] = strconv.FormatInt(e.StuckS, 10)
+		if e.PolledAt != nil {
+			m["polled_at"] = e.PolledAt.UTC().Format(time.RFC3339)
+		}
+	}
 	return m
 }
 

@@ -257,3 +257,62 @@ func TestWaitRefusesBadRequests(t *testing.T) {
 		t.Errorf("a refused wait subscribed: %d", n)
 	}
 }
+
+// B37: a stuck notice is not a change. A wait for a change times out with
+// nothing changed, counts the run as stuck, carries stuck_s in runs, and
+// says so in next; the cursor still parses on the next call.
+func TestWaitStuckIsNotAChange(t *testing.T) {
+	path := socketPath(t)
+	clk := &clock{t: testkit.Now}
+	h := hub.New(clk.now)
+	listen(t, path, h)
+	h.Ingest(ev(t, "requested.payload.json", "a1", 1, nil))
+	s := startSession(t, path, nil, clk.now)
+
+	first := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilChange})
+	if first.Outcome != tapclient.OutcomeMatched || first.Stuck != 0 {
+		t.Fatalf("first wait = %+v", first)
+	}
+	eventually(t, "first wait removed", func() bool { return h.Status().Subscriptions == 0 })
+
+	clk.set(testkit.Now.Add(20 * time.Minute))
+	later(t, h, 0, func() { stuckRun(t, h, clk.now()) })
+	res := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilChange, After: first.Cursor, Timeout: time.Second})
+	if res.Outcome != tapclient.OutcomeTimeout || len(res.Changed) != 0 || res.Pending != 1 || res.Stuck != 1 {
+		t.Fatalf("wait = %+v, want a timeout with one stuck run", res)
+	}
+	if r := res.Runs[0]; r.StuckS != 1200 || r.PolledAt == nil || !r.PolledAt.Equal(clk.now()) {
+		t.Errorf("run = %+v", r)
+	}
+	want := "1 run(s) not completed yet, 1 unchanged for over the stuck threshold; timeout means not yet, not failure. Call wait again with after set to cursor."
+	if res.Next != want {
+		t.Errorf("next = %q\nwant %q", res.Next, want)
+	}
+
+	// The stuck replay is not new to the cursor either.
+	eventually(t, "second wait removed", func() bool { return h.Status().Subscriptions == 0 })
+	again := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilChange, After: res.Cursor, Timeout: time.Second})
+	if again.Outcome != tapclient.OutcomeTimeout || len(again.Changed) != 0 || again.Stuck != 1 || !strings.HasPrefix(again.Cursor, "v1.") {
+		t.Fatalf("follow-up = %+v", again)
+	}
+}
+
+// B38: a cursor from before slice 4 still parses. preSlice is what
+// origin/main (a6181e7, cursor.go unchanged since slice 2) returned for a
+// wait on run 1 requested; it covers run 1, so the stuck notice that
+// follows is not a change.
+func TestPreSliceCursor(t *testing.T) {
+	const preSlice = "v1.AQEBAQA"
+	path := socketPath(t)
+	clk := &clock{t: testkit.Now}
+	h := hub.New(clk.now)
+	listen(t, path, h)
+	h.Ingest(ev(t, "requested.payload.json", "a1", 1, nil))
+	clk.set(testkit.Now.Add(20 * time.Minute))
+	stuckRun(t, h, clk.now())
+	s := startSession(t, path, nil, clk.now)
+	res := waitFor(t, s, tapclient.WaitRequest{Until: tapclient.UntilChange, After: preSlice, Timeout: time.Second})
+	if res.Outcome != tapclient.OutcomeTimeout || len(res.Changed) != 0 || res.Stuck != 1 || res.Cursor != preSlice {
+		t.Fatalf("wait = %+v", res)
+	}
+}

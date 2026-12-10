@@ -59,6 +59,7 @@ type WaitResult struct {
 	Runs          []RunState `json:"runs"`
 	RunsOmitted   int        `json:"runs_omitted"`
 	Pending       int        `json:"pending"`
+	Stuck         int        `json:"stuck"`
 	Red           int        `json:"red"`
 	Replay        bool       `json:"replay"`
 	Gap           bool       `json:"gap"`
@@ -237,6 +238,11 @@ type waiter struct {
 func (w *waiter) apply(e *event.Event, cached bool, arrival time.Time) {
 	key, m := runKey(e), markOf(e)
 	if prev, ok := w.runs[key]; ok && !prev.mark.less(m) {
+		if prev.mark == m && e.StuckS > 0 {
+			// A stuck notice updates the run in place: it is not new and
+			// does not restart the settle window (slice 4 spec 5.4).
+			prev.e = e
+		}
 		return
 	}
 	w.runs[key] = &known{e: e, mark: m, isNew: w.cur.isNew(e.RunID, m, e.UpdatedAt), cached: cached}
@@ -332,6 +338,9 @@ func (w *waiter) result(s *Session, outcome, reason string, start time.Time, sin
 	for _, k := range all {
 		if !k.completed() {
 			res.Pending++
+			if k.e.StuckS > 0 {
+				res.Stuck++
+			}
 		}
 		if k.red() {
 			res.Red++
@@ -388,6 +397,8 @@ func (w *waiter) next(res WaitResult, firstRed int64) string {
 				hint = "`gh run list --commit " + w.req.Key.SHA + "`"
 			}
 			return "No run for this key has reached the daemon. Call list and check receiver.last_delivery_at to see whether webhooks arrive, and fall back to " + hint + "."
+		case res.Stuck > 0:
+			return strconv.Itoa(res.Pending) + " run(s) not completed yet, " + strconv.Itoa(res.Stuck) + " unchanged for over the stuck threshold; timeout means not yet, not failure." + again + "."
 		case res.Pending > 0:
 			return strconv.Itoa(res.Pending) + " run(s) not completed yet; timeout means not yet, not failure." + again + "."
 		default:

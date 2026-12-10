@@ -1110,3 +1110,90 @@ func TestNoGH(t *testing.T) {
 		t.Errorf("after gh returned: state %q, %d calls", st, g.gh.n())
 	}
 }
+
+// B36: no stuck notice while polls fail. A cycle whose tracked-run poll
+// confirms 26 minutes of quiet but whose selector call fails ends in
+// backoff and fires nothing; the next cycle that ends ok fires one.
+func TestStuckWaitsForOKCycle(t *testing.T) {
+	g := newRig(t)
+	g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+	g.webhook(t, "requested.payload.json")
+	quiet := time.Date(2020, 10, 5, 16, 33, 24, 0, time.UTC) // the fixture's updated_at
+	failList := true
+	g.gh.answer = func(_ context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+		if strings.Contains(pathOf(c), "/actions/runs/") {
+			return reply200(runJSON(t, "queued", quiet, nil), nil), nil
+		}
+		if failList {
+			return response(500, nil, ""), nil
+		}
+		return reply200(`[]`, nil), nil
+	}
+	g.c.add(20 * time.Minute)
+	g.cycle()
+	if st := g.status(t); st.State != StateBackoff || st.Stuck != 0 {
+		t.Fatalf("failing cycle status %+v", st)
+	}
+	if evs := g.s.events(); len(evs) != 1 {
+		t.Fatalf("a failing cycle delivered %d events", len(evs)-1)
+	}
+
+	failList = false
+	g.c.add(time.Minute)
+	g.cycle()
+	g.c.add(time.Minute)
+	g.cycle()
+	if st := g.status(t); st.State != StateOK || st.Stuck != 1 {
+		t.Fatalf("ok cycle status %+v", st)
+	}
+	evs := g.s.events()
+	if len(evs) != 2 || evs[1].StuckS == 0 || !strings.Contains(evs[1].Line, " (stuck ") {
+		t.Fatalf("events %+v", evs)
+	}
+	if !strings.Contains(g.log.String(), "runs unchanged past the stuck threshold") {
+		t.Error("notice not logged")
+	}
+}
+
+// B36: a stuck queued run answers its own GET with 304 after the first
+// poll, so the confirming poll in production is a 304. It must still fire
+// the notice once.
+func TestStuckConfirmedBy304(t *testing.T) {
+	g := newRig(t)
+	g.sub(t, hub.SubRequest{SHA: testkit.SHA})
+	g.webhook(t, "requested.payload.json")
+	quiet := time.Date(2020, 10, 5, 16, 33, 24, 0, time.UTC) // the fixture's updated_at
+	var full, notModified int
+	g.gh.answer = func(_ context.Context, c sysexec.Cmd) (sysexec.Result, error) {
+		if !strings.Contains(pathOf(c), "/actions/runs/") {
+			return reply200(`[]`, nil), nil
+		}
+		if full == 0 {
+			full++
+			return reply200(runJSON(t, "queued", quiet, nil), map[string]string{"ETag": `W/"q1"`}), nil
+		}
+		notModified++
+		return response(304, nil, ""), nil
+	}
+	g.cycle()
+	if evs := g.s.events(); len(evs) != 1 {
+		t.Fatalf("first poll delivered %d events", len(evs)-1)
+	}
+	g.c.add(20 * time.Minute)
+	g.cycle()
+	if full != 1 || notModified == 0 {
+		t.Fatalf("run GETs: %d full, %d not modified", full, notModified)
+	}
+	evs := g.s.events()
+	if len(evs) != 2 || evs[1].StuckS == 0 || !strings.Contains(evs[1].Line, " (stuck ") {
+		t.Fatalf("events %+v", evs)
+	}
+	g.c.add(time.Hour)
+	g.cycle()
+	if n := len(g.s.events()); n != 2 {
+		t.Fatalf("notice fired again: %d events", n)
+	}
+	if st := g.status(t); st.Stuck != 1 {
+		t.Fatalf("status %+v", st)
+	}
+}
