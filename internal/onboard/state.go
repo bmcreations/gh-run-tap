@@ -2,14 +2,11 @@ package onboard
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"syscall"
 
 	"github.com/bmcreations/gh-run-tap/internal/privdir"
@@ -170,45 +167,5 @@ func writeState(path string, st State) error {
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, b) {
 		return nil
 	}
-	return writeFileAtomic(path, b, 0o600, true)
-}
-
-// writeFileAtomic writes b to a temporary file beside path, syncs it and
-// renames it over path. private puts the file in a 0700 directory made by
-// privdir.Ensure; otherwise missing directories get 0755.
-func writeFileAtomic(path string, b []byte, mode os.FileMode, private bool) error {
-	dir := filepath.Dir(path)
-	if private {
-		if err := privdir.Ensure(dir); err != nil {
-			return err
-		}
-	} else if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return err
-	}
-	tmp := path + ".tmp-" + hex.EncodeToString(suffix[:])
-	fd, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
-	if err != nil {
-		return err
-	}
-	err = fd.Chmod(mode)
-	if err == nil {
-		_, err = fd.Write(b)
-	}
-	if err == nil {
-		err = fd.Sync()
-	}
-	if cerr := fd.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
+	return privdir.WriteFile(path, b, 0o600, true)
 }
